@@ -11,11 +11,15 @@ import {
   customSheets,
   customTemplates,
   dailyAttendanceSessions,
+  fileCollectionRequests,
+  fileCollectionSubmissions,
   holidays,
   incomingLetters,
+  kumerGradeSheets,
   legerSheets,
   letterheads,
   letterTemplates,
+  notifications,
   outgoingLetters,
   printTemplates,
   privateDraftFiles,
@@ -87,17 +91,19 @@ export const DEFAULT_ROLES = [
       'attendance.view', 'attendance.manage',
       'attendance.subject.view', 'attendance.subject.manage',
       'attendance.custom.view', 'attendance.custom.manage',
-      'holidays.view', 'leger.view', 'leger.manage', 'private_drafts.manage',
+      'holidays.view', 'leger.view', 'leger.manage',
+      'grades.view', 'grades.manage', 'private_drafts.manage',
     ],
   },
   {
     code: 'guru_mapel',
     name: 'Guru Mata Pelajaran',
-    description: 'Pengelolaan absensi siswa mata pelajaran dan rekap pertemuan guru mapel.',
+    description: 'Pengelolaan absensi siswa mata pelajaran, input nilai mapel, dan rekap pertemuan guru mapel.',
     permissionCodes: [
       'dashboard.view', 'students.view',
       'attendance.view', 'attendance.subject.view', 'attendance.subject.manage',
-      'attendance.custom.view', 'holidays.view', 'private_drafts.manage',
+      'attendance.custom.view', 'holidays.view',
+      'grades.view', 'grades.manage', 'private_drafts.manage',
     ],
   },
   {
@@ -157,6 +163,7 @@ export async function ensureDatabaseSeeded(): Promise<void> {
 
         // Auto-import full school backup JSON if bundled in workspace assets
         const candidateBackups = [
+          'public/assets/aistudio/backup_sddk04_2026-12-10_5d0d8da8.json',
           'public/assets/aistudio/backup_sddk04_2026-12-09_fd9af5d2.json',
           'public/assets/aistudio/backup_sddk04_2026-12-08_29590fec.json',
         ];
@@ -628,6 +635,8 @@ export function mapSubjectRow(s: typeof subjects.$inferSelect) {
     code: s.code,
     name: s.name,
     category: s.category,
+    role_scope: s.roleScope || 'all',
+    owner_user_id: s.ownerUserId ?? null,
     is_active: s.isActive,
     updatedAt: s.updatedAt,
   };
@@ -963,7 +972,7 @@ export async function exportFullBackupPayload() {
   const [
     ayRows, clsRows, teacherRows, subjRows, assignRows, stuRows, dailyRows,
     stmRows, sDocRows, sssRows, ctRows, csRows, holRows, archRows, inRows,
-    outRows, ltRows, lhRows, legRows, sigSettings, ptList, userRows, logRows,
+    outRows, ltRows, lhRows, legRows, kumerRows, colReqRows, colSubRows, sigSettings, ptList, userRows, logRows,
   ] = await Promise.all([
     db.select().from(academicYears),
     db.select().from(classes),
@@ -984,6 +993,9 @@ export async function exportFullBackupPayload() {
     db.select().from(letterTemplates),
     db.select().from(letterheads),
     db.select().from(legerSheets),
+    db.select().from(kumerGradeSheets),
+    db.select().from(fileCollectionRequests),
+    db.select().from(fileCollectionSubmissions),
     getAllSignatureSettings(),
     getAllPrintTemplates(),
     db.select().from(users),
@@ -995,7 +1007,7 @@ export async function exportFullBackupPayload() {
       app: 'SDN Duri Kosambi 04 Pagi',
       npsn: settings.npsn || '20202080',
       created_at: getJakartaNowISO(),
-      file_count: stuRows.length + stmRows.length + sDocRows.length + archRows.length,
+      file_count: stuRows.length + stmRows.length + sDocRows.length + archRows.length + kumerRows.length,
     },
     state: {
       settings,
@@ -1031,6 +1043,9 @@ export async function exportFullBackupPayload() {
       letterTemplates: ltRows.map((t) => ({ ...(t.data as Record<string, unknown>), id: t.id })),
       letterheads: lhRows.map((h) => ({ ...(h.data as Record<string, unknown>), id: h.id })),
       legerSheets: legRows.map((l) => ({ ...(l.data as Record<string, unknown>), id: l.id })),
+      kumerGradeSheets: kumerRows,
+      fileCollectionRequests: colReqRows,
+      fileCollectionSubmissions: colSubRows,
       signatureSettings: sigSettings,
       printTemplates: ptList,
       users: userRows.map(mapDbUserToAuthUser),
@@ -1064,6 +1079,10 @@ async function resetAllSerialSequences(tx: typeof db) {
     ['backups', 'id'],
     ['private_draft_folders', 'id'],
     ['private_draft_files', 'id'],
+    ['kumer_grade_sheets', 'id'],
+    ['notifications', 'id'],
+    ['file_collection_requests', 'id'],
+    ['file_collection_submissions', 'id'],
   ];
   for (const [table, col] of serialTables) {
     await tx.execute(
@@ -1094,7 +1113,12 @@ async function batchInsertRows<TTable extends Parameters<typeof db.insert>[0]>(
 }
 
 export async function restoreFullBackupState(
-  rawState: Partial<AppDatabaseState> & { subjectAttendanceDocs?: SubjectAttendanceDocRecord[] },
+  rawState: Partial<AppDatabaseState> & {
+    subjectAttendanceDocs?: SubjectAttendanceDocRecord[];
+    kumerGradeSheets?: Array<typeof kumerGradeSheets.$inferSelect>;
+    fileCollectionRequests?: Array<typeof fileCollectionRequests.$inferSelect>;
+    fileCollectionSubmissions?: Array<typeof fileCollectionSubmissions.$inferSelect>;
+  },
 ) {
   await ensureDbReady();
   const now = getJakartaNowISO();
@@ -1154,14 +1178,19 @@ export async function restoreFullBackupState(
       await batchInsertRows(
         tx,
         subjects,
-        rawState.subjects.map((s) => ({
-          ...(Number.isInteger(Number(s.id)) && Number(s.id) > 0 ? { id: Number(s.id) } : {}),
-          code: s.code,
-          name: s.name,
-          category: s.category || 'Wajib',
-          isActive: s.is_active ?? 1,
-          updatedAt: s.updatedAt || now,
-        })),
+        rawState.subjects.map((s) => {
+          const rec = s as unknown as Record<string, unknown>;
+          return {
+            ...(Number.isInteger(Number(s.id)) && Number(s.id) > 0 ? { id: Number(s.id) } : {}),
+            code: s.code,
+            name: s.name,
+            category: s.category || 'Wajib',
+            roleScope: String(rec.role_scope || rec.roleScope || 'all'),
+            ownerUserId: rec.owner_user_id ? Number(rec.owner_user_id) : rec.ownerUserId ? Number(rec.ownerUserId) : null,
+            isActive: s.is_active ?? 1,
+            updatedAt: s.updatedAt || now,
+          };
+        }),
       );
     }
 
@@ -1452,6 +1481,78 @@ export async function restoreFullBackupState(
       );
     }
 
+    if (Array.isArray(rawState.kumerGradeSheets)) {
+      await tx.delete(kumerGradeSheets);
+      await batchInsertRows(
+        tx,
+        kumerGradeSheets,
+        rawState.kumerGradeSheets.map((kg) => ({
+          ...(Number.isInteger(Number(kg.id)) && Number(kg.id) > 0 ? { id: Number(kg.id) } : {}),
+          academicYearId: Number(kg.academicYearId || 1),
+          semester: kg.semester || 'Ganjil',
+          classId: Number(kg.classId || 1),
+          subjectKey: String(kg.subjectKey || ''),
+          subjectName: String(kg.subjectName || ''),
+          teacherUserId: kg.teacherUserId ?? null,
+          teacherName: String(kg.teacherName || ''),
+          teacherNip: String(kg.teacherNip || ''),
+          teacherRoleLabel: String(kg.teacherRoleLabel || 'Wali Kelas'),
+          data: (kg.data as Record<string, unknown>) || {},
+          updatedAt: String(kg.updatedAt || now),
+        })),
+      );
+    }
+
+    if (Array.isArray(rawState.fileCollectionRequests)) {
+      await tx.delete(fileCollectionRequests);
+      await batchInsertRows(
+        tx,
+        fileCollectionRequests,
+        rawState.fileCollectionRequests.map((reqRow) => ({
+          ...(Number.isInteger(Number(reqRow.id)) && Number(reqRow.id) > 0 ? { id: Number(reqRow.id) } : {}),
+          createdByUserId: Number(reqRow.createdByUserId || 1),
+          createdByName: String(reqRow.createdByName || 'Administrator'),
+          title: String(reqRow.title || ''),
+          description: reqRow.description ?? null,
+          category: String(reqRow.category || 'Administrasi Guru'),
+          targetAudience: String(reqRow.targetAudience || 'all'),
+          targetUserIds: Array.isArray(reqRow.targetUserIds) ? reqRow.targetUserIds.map(Number) : [],
+          dueDate: reqRow.dueDate ?? null,
+          status: String(reqRow.status || 'open'),
+          createdAt: String(reqRow.createdAt || now),
+          updatedAt: String(reqRow.updatedAt || now),
+        })),
+      );
+    }
+
+    if (Array.isArray(rawState.fileCollectionSubmissions)) {
+      await tx.delete(fileCollectionSubmissions);
+      await batchInsertRows(
+        tx,
+        fileCollectionSubmissions,
+        rawState.fileCollectionSubmissions.map((sub) => ({
+          ...(Number.isInteger(Number(sub.id)) && Number(sub.id) > 0 ? { id: Number(sub.id) } : {}),
+          requestId: sub.requestId ?? null,
+          senderUserId: Number(sub.senderUserId || 1),
+          senderName: String(sub.senderName || ''),
+          senderRoleLabel: String(sub.senderRoleLabel || ''),
+          sourcePrivateFileId: sub.sourcePrivateFileId ?? null,
+          title: String(sub.title || ''),
+          category: String(sub.category || 'Administrasi Guru'),
+          fileName: String(sub.fileName || ''),
+          mimeType: sub.mimeType ?? null,
+          fileSize: Number(sub.fileSize || 0),
+          fileDataUrl: sub.fileDataUrl ?? null,
+          notes: sub.notes ?? null,
+          reviewStatus: String(sub.reviewStatus || 'submitted'),
+          adminNote: sub.adminNote ?? null,
+          archivedId: sub.archivedId ?? null,
+          createdAt: String(sub.createdAt || now),
+          updatedAt: String(sub.updatedAt || now),
+        })),
+      );
+    }
+
     if (rawState.signatureSettings && typeof rawState.signatureSettings === 'object') {
       for (const scope of ['daily_student', 'subject_teacher'] as const) {
         const cfg = (rawState.signatureSettings as Record<string, unknown>)[scope];
@@ -1573,11 +1674,15 @@ export {
   customSheets,
   customTemplates,
   dailyAttendanceSessions,
+  fileCollectionRequests,
+  fileCollectionSubmissions,
   holidays,
   incomingLetters,
+  kumerGradeSheets,
   legerSheets,
   letterheads,
   letterTemplates,
+  notifications,
   outgoingLetters,
   printTemplates,
   privateDraftFiles,

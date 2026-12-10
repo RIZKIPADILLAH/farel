@@ -9,6 +9,7 @@ export type ModuleKey =
   | 'compose-letter'
   | 'letterheads'
   | 'students'
+  | 'kumer-grades'
   | 'attendance-daily'
   | 'attendance-homeroom'
   | 'attendance-subject'
@@ -21,10 +22,13 @@ export type ModuleKey =
   | 'print-templates'
   | 'global-search'
   | 'teacher-files'
+  | 'file-collections'
   | 'users'
   | 'backups'
   | 'activity-logs'
   | 'settings';
+
+export type KumerPaperSize = 'A4' | 'F4';
 
 export interface AuthUser {
   id: number;
@@ -36,6 +40,8 @@ export interface AuthUser {
   roleId: number;
   roleCode: 'admin' | 'kepala_sekolah' | 'guru' | 'guru_mapel' | 'staf' | string;
   roleName: string;
+  grade_teacher_scope?: 'admin' | 'kepala_sekolah' | 'guru_mapel' | 'guru_kelas' | 'staf';
+  can_access_kumer_grades?: boolean;
   assignedClassIds: number[];
   assignedSubjectIds?: number[];
   teacherStaffId?: number | null;
@@ -98,6 +104,8 @@ export interface SubjectItem {
   code: string;
   name: string;
   category: string;
+  role_scope?: string;
+  owner_user_id?: number | null;
   is_active: number;
 }
 
@@ -504,7 +512,10 @@ export interface PrivateDraftShareUser {
   username: string;
   role_name: string;
   can_download: number;
+  status?: 'pending' | 'accepted' | 'declined';
+  message?: string | null;
   created_at: string;
+  responded_at?: string | null;
 }
 
 export interface PrivateDraftFile {
@@ -522,7 +533,98 @@ export interface PrivateDraftFile {
   note_content?: string | null;
   shares?: PrivateDraftShareUser[];
   is_shared?: boolean;
+  share_status?: 'pending' | 'accepted' | 'declined';
+  share_message?: string | null;
   can_download?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KumerSubjectOption {
+  id?: number;
+  code: string;
+  name: string;
+  roleScope: 'guru_mapel' | 'guru_kelas' | 'both' | 'custom';
+  isCustom?: boolean;
+  ownerUserId?: number | null;
+}
+
+export interface KumerGradeEntryRow {
+  student_id: number;
+  nis: string;
+  nisn: string | null;
+  full_name: string;
+  gender: string;
+  scores: Record<string, number | null>;
+}
+
+export interface KumerGradeSheetData {
+  id: number;
+  academic_year_id: number;
+  academic_year_name: string;
+  semester: 'Ganjil' | 'Genap';
+  class_id: number;
+  class_name: string;
+  roman_class_name: string;
+  subject_key: string;
+  subject_name: string;
+  teacher_user_id: number | null;
+  teacher_name: string;
+  teacher_nip: string;
+  teacher_role_label: string;
+  document_date: string;
+  notes: string;
+  updated_at: string;
+}
+
+export interface UserNotificationItem {
+  id: number;
+  recipient_user_id: number;
+  sender_user_id: number | null;
+  sender_name: string | null;
+  type: string;
+  title: string;
+  message: string;
+  link_module: string;
+  entity_id: number | null;
+  is_read: number;
+  created_at: string;
+}
+
+export interface FileCollectionRequestItem {
+  id: number;
+  created_by_user_id: number;
+  created_by_name: string;
+  title: string;
+  description: string | null;
+  category: string;
+  target_audience: 'all' | 'guru_kelas' | 'guru_mapel' | 'staf' | 'selected';
+  target_user_ids: number[];
+  due_date: string | null;
+  status: 'open' | 'closed';
+  submission_count?: number;
+  my_submission_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FileCollectionSubmissionItem {
+  id: number;
+  request_id: number | null;
+  request_title?: string | null;
+  sender_user_id: number;
+  sender_name: string;
+  sender_role_label: string;
+  source_private_file_id: number | null;
+  title: string;
+  category: string;
+  file_name: string;
+  mime_type: string | null;
+  file_size: number;
+  notes: string | null;
+  review_status: 'submitted' | 'reviewed' | 'archived';
+  admin_note: string | null;
+  archived_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -535,6 +637,7 @@ export interface StudentRosterActionPayload {
   effective_date: string;
   reason: string;
 }
+
 
 
 

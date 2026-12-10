@@ -69,6 +69,8 @@ export function canInspectAllTeacherFiles(user: {
   );
 }
 
+export type PrivateDraftShareStatus = 'pending' | 'accepted' | 'declined';
+
 export function canAccessPrivateDraftRecord(
   actor: {
     uid: string;
@@ -79,7 +81,11 @@ export function canAccessPrivateDraftRecord(
   record: {
     ownerUid: string;
     ownerUserId?: number | null;
-    shares?: Array<{ shared_with_user_id: number; can_download?: number }>;
+    shares?: Array<{
+      shared_with_user_id: number;
+      can_download?: number;
+      status?: PrivateDraftShareStatus | string;
+    }>;
   },
   action: 'read' | 'download' | 'write',
 ): boolean {
@@ -98,6 +104,24 @@ export function canAccessPrivateDraftRecord(
 
   const share = (record.shares || []).find((s) => Number(s.shared_with_user_id) === actor.userId);
   if (!share) return false;
+
+  const status = share.status || 'accepted';
+  if (status === 'declined') {
+    return false;
+  }
+  // Pending shares allow previewing ('read') so the recipient can inspect the file before accepting or declining,
+  // but block full download until accepted.
+  if (status === 'pending') {
+    return action === 'read';
+  }
   if (action === 'download' && share.can_download === 0) return false;
   return true;
 }
+
+export function canRespondToShare(
+  actorUserId: number,
+  shares: Array<{ shared_with_user_id: number; status?: string }> | undefined,
+): boolean {
+  return (shares || []).some((s) => Number(s.shared_with_user_id) === actorUserId);
+}
+

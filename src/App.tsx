@@ -30,6 +30,7 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  UploadCloud,
   UserCheck,
   UserCog,
   Users,
@@ -38,6 +39,7 @@ import {
 import { apiFetch, getAuthToken, setAuthToken } from './api/client';
 import { auth } from './lib/firebase';
 import { ActivityLogsView } from './components/ActivityLogsView';
+import { AdminFileCollectionView } from './components/AdminFileCollectionView';
 import { ArchivesView } from './components/ArchivesView';
 import { AttendanceCustomView } from './components/AttendanceCustomView';
 import { AttendanceDailyView } from './components/AttendanceDailyView';
@@ -50,6 +52,7 @@ import { DashboardView } from './components/DashboardView';
 import { GlobalSearchView, type GlobalSearchResults } from './components/GlobalSearchView';
 import { HolidayCalendarView } from './components/HolidayCalendarView';
 import { IncomingLettersView } from './components/IncomingLettersView';
+import { KumerGradesView } from './components/KumerGradesView';
 import { LetterheadManagerView } from './components/LetterheadManagerView';
 import { LoginView } from './components/LoginView';
 import { MasterDataView } from './components/MasterDataView';
@@ -61,7 +64,14 @@ import { SignatureSettingsView } from './components/SignatureSettingsView';
 import { StudentsView } from './components/StudentsView';
 import { SubjectTeacherRecapView } from './components/SubjectTeacherRecapView';
 import { UsersView } from './components/UsersView';
-import type { AuthUser, ModuleKey, OutgoingLetter, SchoolSettings, ToastMessage } from './types';
+import type {
+  AuthUser,
+  ModuleKey,
+  OutgoingLetter,
+  SchoolSettings,
+  ToastMessage,
+  UserNotificationItem,
+} from './types';
 
 interface NavItem {
   key: ModuleKey;
@@ -78,6 +88,13 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'classes', label: 'Data Kelas', section: 'Data Master', icon: Building2, permission: 'teachers.view' },
   { key: 'master-data', label: 'Pusat Data Master', section: 'Data Master', icon: Users, permission: 'teachers.view' },
   { key: 'students', label: 'Data Siswa & Leger', section: 'Data Master', icon: Users, permission: 'students.view' },
+  {
+    key: 'kumer-grades',
+    label: 'Daftar Nilai Kumer',
+    section: 'Data Master',
+    icon: BookOpenCheck,
+    permission: ['grades.view', 'attendance.subject.view', 'leger.view', 'students.view'],
+  },
 
   // Attendance Modules
   { key: 'attendance-daily', label: 'Absensi Harian', section: 'Absensi', icon: CalendarCheck, permission: 'attendance.view' },
@@ -99,6 +116,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'letterheads', label: 'Pengaturan Kop Surat', section: 'Surat & Arsip', icon: FileText, permission: ['letterheads.manage', 'settings.manage'] },
   { key: 'archives', label: 'Manajemen Arsip', section: 'Surat & Arsip', icon: Archive, permission: 'archives.view' },
   { key: 'teacher-files', label: 'File Penting Guru', section: 'Surat & Arsip', icon: FolderKey, permission: 'private_drafts.manage' },
+  { key: 'file-collections', label: 'Pengumpulan File ke Admin', section: 'Surat & Arsip', icon: UploadCloud },
   { key: 'incoming-letters', label: 'Surat Masuk', section: 'Surat & Arsip', icon: Inbox, permission: 'incoming.view' },
   { key: 'global-search', label: 'Pencarian Global', section: 'Surat & Arsip', icon: Search },
 
@@ -170,9 +188,11 @@ export function App() {
   const [activeModule, setActiveModule] = useState<ModuleKey>('dashboard');
   const [studentsInitialTab, setStudentsInitialTab] = useState<'students' | 'leger'>('students');
   const [archivesInitialTab, setArchivesInitialTab] = useState<'school' | 'private'>('school');
+  const [privateDraftsTab, setPrivateDraftsTab] = useState<{ tab: 'mine' | 'shared'; nonce: number }>({ tab: 'mine', nonce: 0 });
   const [editingLetter, setEditingLetter] = useState<OutgoingLetter | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const loggingOutRef = useRef(false);
 
   // Header Global Search
   const [headerSearch, setHeaderSearch] = useState('');
@@ -183,6 +203,8 @@ export function App() {
   // Notifications & Profile Menu
   const [showNotif, setShowNotif] = useState(false);
   const [notifs, setNotifs] = useState<Array<{ id: number; action: string; module: string; created_at: string }>>([]);
+  const [userNotifs, setUserNotifs] = useState<UserNotificationItem[]>([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showSchoolModal, setShowSchoolModal] = useState(false);
 
@@ -283,6 +305,7 @@ export function App() {
   }, []);
 
   const handleAuthenticated = async (authUser: AuthUser, loadedSettings?: SchoolSettings | null) => {
+    loggingOutRef.current = false;
     setUser(authUser);
     setAuthError('');
     if (loadedSettings) {
@@ -298,6 +321,14 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    loggingOutRef.current = true;
+    setUser(null);
+    setUserNotifs([]);
+    setUnreadNotifCount(0);
+    setShowNotif(false);
+    setShowProfileMenu(false);
+    setAuthError('');
+    setActiveModule('dashboard');
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -305,23 +336,73 @@ export function App() {
     }
     await signOut(auth).catch(() => {});
     setAuthToken('');
-    setUser(null);
-    setAuthError('');
-    setShowProfileMenu(false);
-    setActiveModule('dashboard');
   };
+
+  const fetchUserNotifications = useCallback(async () => {
+    if (!user || loggingOutRef.current) return;
+    try {
+      const res = await apiFetch<{ items: UserNotificationItem[]; unread_count: number }>('/api/notifications');
+      if (loggingOutRef.current) return;
+      setUserNotifs(res.items || []);
+      setUnreadNotifCount(res.unread_count || 0);
+    } catch {
+      // ignore polling error
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) {
+      setUserNotifs([]);
+      setUnreadNotifCount(0);
+      return;
+    }
+    fetchUserNotifications();
+    const timer = setInterval(fetchUserNotifications, 20000);
+    return () => clearInterval(timer);
+  }, [user, fetchUserNotifications]);
 
   const toggleNotif = async () => {
     const next = !showNotif;
     setShowNotif(next);
     setShowProfileMenu(false);
     if (next && user) {
+      await fetchUserNotifications();
       try {
         const res = await apiFetch<{ recentActivities: Array<{ id: number; action: string; module: string; created_at: string }> }>('/api/dashboard');
-        setNotifs(res.recentActivities.slice(0, 6));
+        setNotifs(res.recentActivities.slice(0, 5));
       } catch {
         setNotifs([]);
       }
+    }
+  };
+
+  const handleNotificationClick = async (item: UserNotificationItem) => {
+    if (item.is_read === 0) {
+      try {
+        await apiFetch(`/api/notifications/${item.id}/read`, { method: 'POST' });
+        setUserNotifs((prev) => prev.map((n) => (n.id === item.id ? { ...n, is_read: 1 } : n)));
+        setUnreadNotifCount((c) => Math.max(0, c - 1));
+      } catch {
+        // ignore
+      }
+    }
+    setShowNotif(false);
+    const targetMod = (item.link_module || 'teacher-files') as ModuleKey;
+    if (targetMod === 'teacher-files') {
+      const desiredTab =
+        item.type === 'file_share_request' || item.type === 'share_received' ? 'shared' : 'mine';
+      setPrivateDraftsTab((prev) => ({ tab: desiredTab, nonce: prev.nonce + 1 }));
+    }
+    navigateTo(targetMod);
+  };
+
+  const handleMarkAllRead = async () => {
+    try {
+      await apiFetch('/api/notifications/read-all', { method: 'POST' });
+      setUserNotifs((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+      setUnreadNotifCount(0);
+    } catch {
+      // ignore
     }
   };
 
@@ -349,6 +430,9 @@ export function App() {
   }
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.key === 'kumer-grades') {
+      return Boolean(user.can_access_kumer_grades);
+    }
     if (!item.permission || user.roleCode === 'admin') return true;
     if (Array.isArray(item.permission)) {
       return item.permission.some((p) => user.permissions.includes(p));
@@ -600,28 +684,77 @@ export function App() {
                   type="button"
                   aria-label="Notifikasi aktivitas"
                   onClick={toggleNotif}
-                  className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 cursor-pointer"
+                  className="relative p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 cursor-pointer"
                 >
                   <Bell className="w-4 h-4" />
+                  {unreadNotifCount > 0 && (
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 bg-red-600 text-white text-[10px] font-bold rounded-full flex items-center justify-center tabular-nums">
+                      {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                    </span>
+                  )}
                 </button>
                 {showNotif && (
-                  <div className="absolute right-0 mt-2 w-80 bg-white border border-slate-200 rounded-xl shadow-lg p-3 z-50">
-                    <div className="font-bold text-xs text-slate-900 pb-2 border-b border-slate-100">
-                      Aktivitas Sistem Terbaru
+                  <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-slate-200 rounded-xl shadow-lg p-3 z-50 space-y-2.5">
+                    <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                      <span className="font-bold text-xs text-slate-900">
+                        Notifikasi Anda ({unreadNotifCount} belum dibaca)
+                      </span>
+                      {unreadNotifCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleMarkAllRead}
+                          className="text-[11px] font-semibold text-[#0B4EA2] hover:underline cursor-pointer"
+                        >
+                          Tandai semua dibaca
+                        </button>
+                      )}
                     </div>
-                    <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs">
-                      {notifs.length === 0 ? (
-                        <div className="py-4 text-center text-slate-500">Belum ada notifikasi.</div>
+                    <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto text-xs">
+                      {userNotifs.length === 0 ? (
+                        <div className="py-3 text-center text-slate-500">Belum ada notifikasi pribadi.</div>
                       ) : (
-                        notifs.map((n) => (
-                          <div key={n.id} className="py-2">
-                            <div className="font-medium text-slate-800">{n.action}</div>
-                            <div className="text-slate-500 text-[11px]">
-                              {n.module} · {n.created_at}
+                        userNotifs.map((n) => (
+                          <button
+                            key={`un-${n.id}`}
+                            type="button"
+                            onClick={() => handleNotificationClick(n)}
+                            className={`w-full text-left py-2 px-2 rounded hover:bg-slate-50 cursor-pointer block ${
+                              n.is_read === 0 ? 'bg-sky-50/70' : ''
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-slate-900">{n.title}</span>
+                              {n.is_read === 0 && (
+                                <span className="w-2 h-2 rounded-full bg-[#0B4EA2] shrink-0" />
+                              )}
                             </div>
-                          </div>
+                            <div className="text-slate-700 mt-0.5 leading-snug">{n.message}</div>
+                            <div className="text-slate-400 text-[10px] mt-0.5 font-mono">
+                              {n.created_at?.replace('T', ' ').slice(0, 16)}
+                            </div>
+                          </button>
                         ))
                       )}
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-100">
+                      <div className="font-bold text-[11px] text-slate-500 uppercase tracking-wider mb-1">
+                        Aktivitas Sistem Terbaru
+                      </div>
+                      <div className="divide-y divide-slate-100 max-h-36 overflow-y-auto text-xs">
+                        {notifs.length === 0 ? (
+                          <div className="py-2 text-center text-slate-400">Tidak ada aktivitas terbaru.</div>
+                        ) : (
+                          notifs.map((n) => (
+                            <div key={n.id} className="py-1.5">
+                              <div className="font-medium text-slate-800">{n.action}</div>
+                              <div className="text-slate-500 text-[10px]">
+                                {n.module} · {n.created_at}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -729,7 +862,32 @@ export function App() {
               <ArchivesView user={user} initialTab={archivesInitialTab} notify={notify} />
             )}
             {activeModule === 'teacher-files' && (
-              <PrivateDraftsPanel user={user} notify={notify} />
+              <PrivateDraftsPanel
+                user={user}
+                notify={notify}
+                initialTab={privateDraftsTab.tab}
+                initialTabNonce={privateDraftsTab.nonce}
+                onNotificationsChanged={fetchUserNotifications}
+              />
+            )}
+            {activeModule === 'file-collections' && (
+              <AdminFileCollectionView
+                user={user}
+                notify={notify}
+                onNotificationsChanged={fetchUserNotifications}
+              />
+            )}
+            {activeModule === 'kumer-grades' && (
+              user.can_access_kumer_grades ? (
+                <KumerGradesView user={user} settings={settings} notify={notify} />
+              ) : (
+                <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-2">
+                  <h2 className="text-lg font-bold text-slate-900">Akses Terbatas</h2>
+                  <p className="text-sm text-slate-600">
+                    Fitur Daftar Nilai Kurikulum Merdeka hanya tersedia untuk Guru Wali Kelas dan Guru Mata Pelajaran.
+                  </p>
+                </div>
+              )
             )}
             {activeModule === 'incoming-letters' && (
               <IncomingLettersView user={user} settings={settings} notify={notify} />

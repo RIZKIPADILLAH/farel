@@ -311,6 +311,7 @@ export const ALL_PERMISSIONS = [
   'users.manage', 'backups.manage', 'logs.view',
   'settings.manage', 'settings.npsn',
   'leger.view', 'leger.manage',
+  'grades.view', 'grades.manage',
   'private_drafts.manage', 'private_drafts.inspect_all',
 ];
 

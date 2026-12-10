@@ -99,3 +99,37 @@ test('canAccessPrivateDraftRecord isolates private teacher files and enforces ad
   assert.equal(canAccessPrivateDraftRecord(admin, privateDocOwnedByA, 'read'), true);
   assert.equal(canAccessPrivateDraftRecord(teacherA, privateDocOwnedByA, 'read'), true);
 });
+
+test('canAccessPrivateDraftRecord enforces pending preview, accepted download, and declined revocation', () => {
+  const recipient = {
+    uid: 'uid-fitri',
+    userId: 17,
+    roleCode: 'guru',
+    permissions: ['private_drafts.manage'],
+  };
+
+  const pendingShareDoc = {
+    ownerUid: 'uid-arini',
+    ownerUserId: 6,
+    shares: [{ shared_with_user_id: 17, can_download: 1, status: 'pending' }],
+  };
+  assert.equal(canAccessPrivateDraftRecord(recipient, pendingShareDoc, 'read'), true);
+  assert.equal(canAccessPrivateDraftRecord(recipient, pendingShareDoc, 'download'), false);
+
+  const acceptedShareDoc = {
+    ownerUid: 'uid-arini',
+    ownerUserId: 6,
+    shares: [{ shared_with_user_id: 17, can_download: 1, status: 'accepted' }],
+  };
+  assert.equal(canAccessPrivateDraftRecord(recipient, acceptedShareDoc, 'read'), true);
+  assert.equal(canAccessPrivateDraftRecord(recipient, acceptedShareDoc, 'download'), true);
+
+  const declinedShareDoc = {
+    ownerUid: 'uid-arini',
+    ownerUserId: 6,
+    shares: [{ shared_with_user_id: 17, can_download: 1, status: 'declined' }],
+  };
+  assert.equal(canAccessPrivateDraftRecord(recipient, declinedShareDoc, 'read'), false);
+  assert.equal(canAccessPrivateDraftRecord(recipient, declinedShareDoc, 'download'), false);
+});
+

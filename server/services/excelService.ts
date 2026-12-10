@@ -13,6 +13,13 @@ import {
   type LegerSubjectConfig,
 } from '../utils/legerCalculations.ts';
 import {
+  formatKumerRomanClassName,
+  formatKumerSemesterRoman,
+  KUMER_SCORE_COLUMNS,
+  parseKumerScoreValue,
+  type KumerScoreMap,
+} from '../utils/kumerGradeLogic.ts';
+import {
   formatMonthsSpanLabel,
   formatRomanClassLabel,
   INDONESIAN_MONTH_NAMES,
@@ -1680,5 +1687,264 @@ export async function buildSubjectStudentDocExcelBuffer(params: {
   const arr = await wb.xlsx.writeBuffer();
   return Buffer.from(arr);
 }
+
+export async function buildKumerGradeExcelBuffer(params: {
+  academicYearName: string;
+  semester: 'Ganjil' | 'Genap';
+  className: string;
+  subjectName: string;
+  teacherName: string;
+  teacherNip?: string | null;
+  teacherRoleLabel?: string;
+  documentDate?: string;
+  paperSize?: 'A4' | 'F4' | string;
+  rows: Array<{
+    nis: string;
+    full_name: string;
+    scores: KumerScoreMap;
+  }>;
+  settings: Record<string, string>;
+}): Promise<Buffer> {
+  const isF4 = String(params.paperSize || '').trim().toUpperCase() === 'F4';
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Daftar Nilai Kumer', {
+    pageSetup: {
+      paperSize: (isF4 ? 14 : 9) as unknown as ExcelJS.PaperSize,
+      orientation: 'portrait',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 1,
+    },
+  });
+
+  const totalCols = 29;
+  const lastColLetter = ws.getColumn(totalCols).letter; // AC
+  const romanClass = formatKumerRomanClassName(params.className);
+  const romanSem = formatKumerSemesterRoman(params.semester);
+
+  ws.mergeCells(`A1:${lastColLetter}1`);
+  ws.getCell('A1').value = 'DAFTAR NILAI';
+  ws.getCell('A1').font = { bold: true, size: 12 };
+  ws.getCell('A1').alignment = { horizontal: 'center' };
+
+  ws.mergeCells(`A2:${lastColLetter}2`);
+  ws.getCell('A2').value = `SEMESTER ${romanSem} TAHUN PELAJARAN ${params.academicYearName}`;
+  ws.getCell('A2').font = { bold: true, size: 11 };
+  ws.getCell('A2').alignment = { horizontal: 'center' };
+
+  ws.addRow([]);
+  ws.getCell('A4').value = 'KELAS';
+  ws.getCell('A4').font = { bold: true, size: 10 };
+  ws.getCell('C4').value = `: ${romanClass}`;
+  ws.getCell('C4').font = { bold: true, size: 10 };
+
+  ws.getCell('A5').value = 'MATA PELAJARAN';
+  ws.getCell('A5').font = { bold: true, size: 10 };
+  ws.getCell('C5').value = `: ${params.subjectName.toUpperCase()}`;
+  ws.getCell('C5').font = { bold: true, size: 10 };
+
+  ws.addRow([]);
+
+  // Row 7, 8, 9 (3-row header matching PDF)
+  const r7Vals = new Array(totalCols).fill('');
+  r7Vals[0] = 'NO. URUT';
+  r7Vals[1] = 'NO. INDUK';
+  r7Vals[2] = 'NAMA';
+  r7Vals[3] = 'FORMATIF';
+  r7Vals[23] = 'SUMATIF LINGKUP MATERI';
+  r7Vals[28] = 'SUMATIF AKHIR SEMESTER';
+  const r7 = ws.addRow(r7Vals);
+
+  const r8Vals = new Array(totalCols).fill('');
+  for (let lm = 0; lm < 5; lm++) {
+    r8Vals[3 + lm * 4] = `Lingkup Materi ${lm + 1}`;
+  }
+  const r8 = ws.addRow(r8Vals);
+
+  const r9Vals = new Array(totalCols).fill('');
+  for (let lm = 0; lm < 5; lm++) {
+    for (let tp = 0; tp < 4; tp++) {
+      r9Vals[3 + lm * 4 + tp] = `TP${tp + 1}`;
+    }
+    r9Vals[23 + lm] = `LM${lm + 1}`;
+  }
+  const r9 = ws.addRow(r9Vals);
+
+  ws.mergeCells('A7:A9');
+  ws.mergeCells('B7:B9');
+  ws.mergeCells('C7:C9');
+  ws.mergeCells('D7:W7');
+  for (let lm = 0; lm < 5; lm++) {
+    const startL = ws.getColumn(4 + lm * 4).letter;
+    const endL = ws.getColumn(7 + lm * 4).letter;
+    ws.mergeCells(`${startL}8:${endL}8`);
+  }
+  ws.mergeCells('X7:AB8');
+  ws.mergeCells('AC7:AC9');
+
+  [r7, r8, r9].forEach((hdrRow) => {
+    hdrRow.height = 19;
+    hdrRow.eachCell({ includeEmpty: true }, (c) => {
+      c.font = { bold: true, size: 8.5 };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+      c.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      c.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+    });
+  });
+
+  params.rows.forEach((row, idx) => {
+    const scoreCells = KUMER_SCORE_COLUMNS.map((col) => {
+      const val = row.scores?.[col.key];
+      return typeof val === 'number' && Number.isFinite(val) ? val : null;
+    });
+    const r = ws.addRow([idx + 1, row.nis || '', row.full_name, ...scoreCells]);
+    r.height = 17;
+    r.eachCell({ includeEmpty: true }, (c, colNum) => {
+      c.font = { size: 9 };
+      c.alignment = { horizontal: colNum === 3 ? 'left' : 'center', vertical: 'middle' };
+      c.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+    });
+  });
+
+  ws.getColumn(1).width = 6.5;
+  ws.getColumn(2).width = 11;
+  ws.getColumn(3).width = 28;
+  for (let i = 4; i <= 28; i++) {
+    ws.getColumn(i).width = 4.6;
+  }
+  ws.getColumn(29).width = 11;
+
+  ws.addRow([]);
+  ws.addRow(['Keterangan:']);
+  ws.addRow(['TP = Tujuan Pembelajaran']);
+  ws.addRow(['LM = Lingkup Materi']);
+
+  const cityName = params.settings.city_name || 'Jakarta';
+  const docDateText = params.documentDate
+    ? formatTanggalIndonesia(params.documentDate)
+    : '................................';
+  const rightCol = 21;
+  const makeSigRow = (leftText: string, rightText: string) => {
+    const arr = new Array(totalCols).fill('');
+    arr[2] = leftText;
+    arr[rightCol - 1] = rightText;
+    return ws.addRow(arr);
+  };
+  makeSigRow('Mengetahui,', `${cityName}, ${docDateText}`);
+  makeSigRow('Kepala sekolah', `${params.teacherRoleLabel || 'Wali Kelas'},`);
+  ws.addRow([]);
+  ws.addRow([]);
+  const nameRow = makeSigRow(
+    params.settings.signer_name || 'Sukaesih, S.Pd.',
+    params.teacherName || '........................................',
+  );
+  nameRow.getCell(3).font = { bold: true, underline: true, size: 9.5 };
+  nameRow.getCell(rightCol).font = { bold: true, underline: Boolean(params.teacherName), size: 9.5 };
+  makeSigRow(
+    `NIP. ${params.settings.signer_nip || '197504081998032003'}`,
+    params.teacherNip ? `NIP. ${params.teacherNip}` : 'NIP.',
+  );
+
+  ws.pageSetup = {
+    paperSize: (isF4 ? 14 : 9) as unknown as ExcelJS.PaperSize,
+    orientation: 'portrait',
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 1,
+    margins: {
+      left: 0.2,
+      right: 0.2,
+      top: 0.3,
+      bottom: 0.3,
+      header: 0.15,
+      footer: 0.15,
+    },
+    printArea: `A1:${lastColLetter}${ws.rowCount}`,
+    printTitlesRow: '7:9',
+  };
+  ws.headerFooter = {
+    oddFooter: `&L${(params.settings.school_name || 'SD NEGERI DURI KOSAMBI 04 PAGI').toUpperCase()}&R${isF4 ? 'Portrait F4' : 'Portrait A4'} · Hal. &P / &N`,
+  };
+
+  const arr = await wb.xlsx.writeBuffer();
+  return Buffer.from(arr);
+}
+
+export async function parseKumerImportExcel(buffer: Buffer): Promise<{
+  ok: boolean;
+  error?: string;
+  rows: Array<{ rowNumber: number; nis: string; full_name: string; scores: KumerScoreMap }>;
+}> {
+  const wb = new ExcelJS.Workbook();
+  try {
+    await wb.xlsx.load(buffer as unknown as ArrayBuffer);
+  } catch {
+    return { ok: false, error: 'File Excel (.xlsx) tidak dapat dibaca.', rows: [] };
+  }
+  const ws = wb.worksheets[0];
+  if (!ws) {
+    return { ok: false, error: 'Workbook tidak memiliki worksheet.', rows: [] };
+  }
+
+  let tpHeaderRowIdx = -1;
+  let colNis = 2;
+  let colName = 3;
+  let firstScoreCol = 4;
+
+  for (let r = 1; r <= Math.min(20, ws.rowCount); r++) {
+    const texts: Array<{ col: number; text: string }> = [];
+    ws.getRow(r).eachCell((cell, colNum) => {
+      texts.push({ col: colNum, text: extractExcelCellValue(cell.value).toLowerCase().trim() });
+    });
+    const nisMatch = texts.find((t) => t.text.includes('induk') || t.text === 'nis');
+    if (nisMatch) colNis = nisMatch.col;
+    const nameMatch = texts.find((t) => t.text === 'nama' || t.text.includes('nama siswa'));
+    if (nameMatch) colName = nameMatch.col;
+    const tp1Match = texts.find((t) => t.text === 'tp1');
+    if (tp1Match) {
+      tpHeaderRowIdx = r;
+      firstScoreCol = tp1Match.col;
+      break;
+    }
+  }
+
+  if (tpHeaderRowIdx === -1) {
+    return {
+      ok: false,
+      error: 'Header kolom Daftar Nilai Kumer (TP1..TP4, LM1..LM5) tidak ditemukan pada baris 1–20.',
+      rows: [],
+    };
+  }
+
+  const rows: Array<{ rowNumber: number; nis: string; full_name: string; scores: KumerScoreMap }> = [];
+  for (let r = tpHeaderRowIdx + 1; r <= ws.rowCount; r++) {
+    const row = ws.getRow(r);
+    const nis = extractExcelCellValue(row.getCell(colNis).value).trim();
+    const fullName = extractExcelCellValue(row.getCell(colName).value).trim();
+    if (!nis && !fullName) continue;
+    if (/^(keterangan|tp\s*=|lm\s*=|mengetahui|kepala sekolah|wali kelas|guru|jakarta)/i.test(fullName || nis)) {
+      continue;
+    }
+
+    const scores: KumerScoreMap = {};
+    KUMER_SCORE_COLUMNS.forEach((col, idx) => {
+      const txt = extractExcelCellValue(row.getCell(firstScoreCol + idx).value);
+      const parsed = parseKumerScoreValue(txt);
+      if (parsed.valid && parsed.value !== null) {
+        scores[col.key] = parsed.value;
+      }
+    });
+
+    rows.push({
+      rowNumber: r,
+      nis,
+      full_name: fullName,
+      scores,
+    });
+  }
+
+  return { ok: true, rows };
+}
+
 
 

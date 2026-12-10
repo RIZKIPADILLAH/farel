@@ -56,6 +56,8 @@ export const subjects = pgTable('subjects', {
   code: text('code').notNull(),
   name: text('name').notNull(),
   category: text('category').notNull().default('Wajib'),
+  roleScope: text('role_scope').notNull().default('all'),
+  ownerUserId: integer('owner_user_id'),
   isActive: integer('is_active').notNull().default(1),
   updatedAt: text('updated_at').notNull(),
 });
@@ -294,3 +296,69 @@ export const privateDraftFiles = pgTable('private_draft_files', {
   shares: jsonb('shares').$type<Array<Record<string, unknown>>>().notNull().default([]),
   updatedAt: text('updated_at').notNull(),
 });
+
+export const kumerGradeSheets = pgTable('kumer_grade_sheets', {
+  id: serial('id').primaryKey(),
+  academicYearId: integer('academic_year_id').notNull(),
+  semester: text('semester').notNull().default('Ganjil'),
+  classId: integer('class_id').notNull(),
+  subjectKey: text('subject_key').notNull(),
+  subjectName: text('subject_name').notNull(),
+  teacherUserId: integer('teacher_user_id'),
+  teacherName: text('teacher_name').notNull().default(''),
+  teacherNip: text('teacher_nip').notNull().default(''),
+  teacherRoleLabel: text('teacher_role_label').notNull().default('Wali Kelas'),
+  data: jsonb('data').$type<Record<string, unknown>>().notNull().default({}),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const notifications = pgTable('notifications', {
+  id: serial('id').primaryKey(),
+  recipientUserId: integer('recipient_user_id').notNull(),
+  senderUserId: integer('sender_user_id'),
+  senderName: text('sender_name'),
+  type: text('type').notNull(),
+  title: text('title').notNull(),
+  message: text('message').notNull(),
+  linkModule: text('link_module').notNull().default('teacher-files'),
+  entityId: integer('entity_id'),
+  isRead: integer('is_read').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+});
+
+export const fileCollectionRequests = pgTable('file_collection_requests', {
+  id: serial('id').primaryKey(),
+  createdByUserId: integer('created_by_user_id').notNull(),
+  createdByName: text('created_by_name').notNull(),
+  title: text('title').notNull(),
+  description: text('description'),
+  category: text('category').notNull().default('Administrasi Guru'),
+  targetAudience: text('target_audience').notNull().default('all'),
+  targetUserIds: jsonb('target_user_ids').$type<number[]>().notNull().default([]),
+  dueDate: text('due_date'),
+  status: text('status').notNull().default('open'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const fileCollectionSubmissions = pgTable('file_collection_submissions', {
+  id: serial('id').primaryKey(),
+  requestId: integer('request_id'),
+  senderUserId: integer('sender_user_id').notNull(),
+  senderName: text('sender_name').notNull(),
+  senderRoleLabel: text('sender_role_label').notNull(),
+  sourcePrivateFileId: integer('source_private_file_id'),
+  title: text('title').notNull(),
+  category: text('category').notNull().default('Administrasi Guru'),
+  fileName: text('file_name').notNull(),
+  mimeType: text('mime_type'),
+  fileSize: integer('file_size').notNull().default(0),
+  fileDataUrl: text('file_data_url'),
+  notes: text('notes'),
+  reviewStatus: text('review_status').notNull().default('submitted'),
+  adminNote: text('admin_note'),
+  archivedId: integer('archived_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+

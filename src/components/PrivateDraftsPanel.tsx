@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Check,
   Download,
   Edit3,
   Eye,
@@ -9,6 +10,7 @@ import {
   Lock,
   Plus,
   Search,
+  Send,
   Share2,
   StickyNote,
   Trash2,
@@ -23,11 +25,20 @@ import {
   formatBytes,
   formatDateId,
 } from '../api/client';
-import type { AuthUser, PrivateDraftFile, PrivateDraftFolder, PrivateDraftShareUser } from '../types';
+import type {
+  AuthUser,
+  FileCollectionRequestItem,
+  PrivateDraftFile,
+  PrivateDraftFolder,
+  PrivateDraftShareUser,
+} from '../types';
 
 interface PrivateDraftsPanelProps {
   user: AuthUser;
   notify: (type: 'success' | 'error' | 'info', text: string) => void;
+  initialTab?: 'mine' | 'shared';
+  initialTabNonce?: number;
+  onNotificationsChanged?: () => void;
 }
 
 const FOLDER_COLORS = ['#0B4EA2', '#007D99', '#15803D', '#B45309', '#6D28D9', '#BE123C'];
@@ -56,8 +67,20 @@ interface VaultOwnerOption {
   position?: string | null;
 }
 
-export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, notify }) => {
-  const [scope, setScope] = useState<'mine' | 'shared'>('mine');
+export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({
+  user,
+  notify,
+  initialTab = 'mine',
+  initialTabNonce = 0,
+  onNotificationsChanged,
+}) => {
+  const [scope, setScope] = useState<'mine' | 'shared'>(initialTab);
+
+  useEffect(() => {
+    if (initialTabNonce > 0) {
+      setScope(initialTab);
+    }
+  }, [initialTab, initialTabNonce]);
   const [canInspectAll, setCanInspectAll] = useState(false);
   const [owners, setOwners] = useState<VaultOwnerOption[]>([]);
   const [selectedOwnerId, setSelectedOwnerId] = useState<string>(String(user.id));
@@ -66,6 +89,7 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
   const [selectedFolderId, setSelectedFolderId] = useState<string>('all');
   const [files, setFiles] = useState<PrivateDraftFile[]>([]);
   const [sharedFiles, setSharedFiles] = useState<PrivateDraftFile[]>([]);
+  const [pendingShareCount, setPendingShareCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
@@ -117,6 +141,15 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
   const [activeShares, setActiveShares] = useState<PrivateDraftShareUser[]>([]);
   const [shareUserId, setShareUserId] = useState('');
   const [shareCanDownload, setShareCanDownload] = useState(true);
+  const [shareMessage, setShareMessage] = useState('');
+  const [respondingId, setRespondingId] = useState<number | null>(null);
+
+  // Quick Submit to Admin Modal
+  const [submitAdminTarget, setSubmitAdminTarget] = useState<PrivateDraftFile | null>(null);
+  const [openAdminRequests, setOpenAdminRequests] = useState<FileCollectionRequestItem[]>([]);
+  const [submitAdminReqId, setSubmitAdminReqId] = useState('');
+  const [submitAdminNote, setSubmitAdminNote] = useState('');
+  const [submittingToAdmin, setSubmittingToAdmin] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<PrivateDraftFile | null>(null);
 
@@ -142,12 +175,39 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
     }
   }, [notify, selectedOwnerId, user.id]);
 
+  const refreshSharedSummary = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ files: PrivateDraftFile[]; pending_count?: number }>(
+        '/api/private-drafts/shared-with-me',
+      );
+      setSharedFiles(res.files || []);
+      const pending =
+        typeof res.pending_count === 'number'
+          ? res.pending_count
+          : (res.files || []).filter((f) => f.share_status === 'pending').length;
+      setPendingShareCount(pending);
+    } catch {
+      // ignore background summary error
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshSharedSummary();
+  }, [refreshSharedSummary]);
+
   const loadFiles = useCallback(async () => {
     setLoading(true);
     try {
       if (scope === 'shared') {
-        const res = await apiFetch<{ files: PrivateDraftFile[] }>('/api/private-drafts/shared-with-me');
-        setSharedFiles(res.files);
+        const res = await apiFetch<{ files: PrivateDraftFile[]; pending_count?: number }>(
+          '/api/private-drafts/shared-with-me',
+        );
+        setSharedFiles(res.files || []);
+        const pending =
+          typeof res.pending_count === 'number'
+            ? res.pending_count
+            : (res.files || []).filter((f) => f.share_status === 'pending').length;
+        setPendingShareCount(pending);
       } else {
         const qs = new URLSearchParams();
         if (selectedOwnerId && selectedOwnerId !== String(user.id)) qs.set('owner_user_id', selectedOwnerId);
@@ -353,6 +413,7 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
   const openShareModal = async (item: PrivateDraftFile) => {
     setShareTarget(item);
     setShareUserId('');
+    setShareMessage('');
     setShareCanDownload(true);
     try {
       const [candRes, sharesRes] = await Promise.all([
@@ -371,22 +432,84 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
   const handleAddShare = async () => {
     if (!shareTarget || !shareUserId) return;
     try {
-      await apiFetch(`/api/private-drafts/files/${shareTarget.id}/shares`, {
-        method: 'POST',
-        body: JSON.stringify({
-          shared_with_user_id: Number(shareUserId),
-          can_download: shareCanDownload,
-        }),
-      });
-      const res = await apiFetch<{ shares: PrivateDraftShareUser[] }>(
+      const shareRes = await apiFetch<{ shares: PrivateDraftShareUser[]; message?: string }>(
         `/api/private-drafts/files/${shareTarget.id}/shares`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            shared_with_user_id: Number(shareUserId),
+            can_download: shareCanDownload,
+            message: shareMessage.trim() || undefined,
+          }),
+        },
       );
-      setActiveShares(res.shares);
+      setActiveShares(shareRes.shares || []);
       setShareUserId('');
-      notify('success', 'Akses berbagi diperbarui.');
+      setShareMessage('');
+      notify('success', shareRes.message || 'Permintaan berbagi file dikirim ke penerima.');
       loadFiles();
+      onNotificationsChanged?.();
     } catch (err) {
       notify('error', (err as Error).message);
+    }
+  };
+
+  const handleRespondToShare = async (fileId: number, decision: 'accept' | 'decline') => {
+    setRespondingId(fileId);
+    try {
+      const res = await apiFetch<{ message: string }>(`/api/private-drafts/files/${fileId}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      notify('success', res.message);
+      if (previewItem?.id === fileId) {
+        if (previewUrl) URL.revokeObjectURL(previewUrl);
+        setPreviewUrl('');
+        setPreviewItem(null);
+      }
+      await refreshSharedSummary();
+      onNotificationsChanged?.();
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setRespondingId(null);
+    }
+  };
+
+  const openSubmitToAdminModal = async (item: PrivateDraftFile) => {
+    setSubmitAdminTarget(item);
+    setSubmitAdminReqId('');
+    setSubmitAdminNote('');
+    try {
+      const res = await apiFetch<{ items: FileCollectionRequestItem[] }>('/api/file-collections/requests');
+      setOpenAdminRequests((res.items || []).filter((r) => r.status === 'open'));
+    } catch {
+      setOpenAdminRequests([]);
+    }
+  };
+
+  const handleSubmitToAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!submitAdminTarget) return;
+    setSubmittingToAdmin(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/file-collections/submissions', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_private_file_id: submitAdminTarget.id,
+          request_id: submitAdminReqId ? Number(submitAdminReqId) : null,
+          title: submitAdminTarget.title,
+          category: submitAdminTarget.category,
+          notes: submitAdminNote.trim() || undefined,
+        }),
+      });
+      notify('success', res.message);
+      setSubmitAdminTarget(null);
+      onNotificationsChanged?.();
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSubmittingToAdmin(false);
     }
   };
 
@@ -454,11 +577,11 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
             </select>
           )}
 
-          <div className="inline-flex bg-slate-100 p-1 rounded-lg border border-slate-200 text-xs font-semibold">
+          <div className="inline-flex bg-slate-100 p-1 rounded-lg border border-slate-200 text-xs font-semibold shrink-0">
             <button
               type="button"
               onClick={() => setScope('mine')}
-              className={`px-3 py-1.5 rounded-md cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md whitespace-nowrap cursor-pointer ${
                 scope === 'mine' ? 'bg-white text-[#0B4EA2] shadow-sm' : 'text-slate-600'
               }`}
             >
@@ -467,12 +590,17 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
             <button
               type="button"
               onClick={() => setScope('shared')}
-              className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer ${
+              className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 scope === 'shared' ? 'bg-white text-[#0B4EA2] shadow-sm' : 'text-slate-600'
               }`}
             >
-              <Users className="w-3.5 h-3.5" />
+              <Users className="w-3.5 h-3.5 shrink-0" />
               Dibagikan ke Saya
+              {pendingShareCount > 0 && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-red-600 text-white rounded-full tabular-nums">
+                  {pendingShareCount}
+                </span>
+              )}
             </button>
           </div>
 
@@ -593,6 +721,72 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
         )}
 
         <div className={`${scope === 'mine' ? 'lg:col-span-9' : 'lg:col-span-12'} space-y-4`}>
+          {scope === 'shared' && sharedFiles.some((f) => f.share_status === 'pending') && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-900">
+                    Permintaan File Masuk ({sharedFiles.filter((f) => f.share_status === 'pending').length} Menunggu Persetujuan Anda)
+                  </h3>
+                  <p className="text-xs text-amber-800">
+                    Lihat isi berkas terlebih dahulu sebelum memilih <strong>Terima</strong> atau <strong>Tolak</strong>.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {sharedFiles
+                  .filter((f) => f.share_status === 'pending')
+                  .map((item) => (
+                    <div
+                      key={`pending-${item.id}`}
+                      className="bg-white border border-amber-200 rounded-lg p-3.5 flex flex-col justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="text-sm font-bold text-slate-900">{item.title}</div>
+                        <div className="text-xs text-slate-600">
+                          Dari: <span className="font-semibold text-slate-800">{item.owner_name || 'Rekan Guru'}</span> ·{' '}
+                          {item.category}
+                          {item.file_name ? ` · ${item.file_name} (${formatBytes(item.file_size)})` : ''}
+                        </div>
+                        {item.share_message && (
+                          <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 mt-1">
+                            Pesan pengirim: &ldquo;{item.share_message}&rdquo;
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openPreview(item)}
+                          className="px-2.5 py-1.5 text-xs font-semibold border border-slate-300 text-slate-700 hover:bg-slate-50 rounded-lg flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Lihat Dulu
+                        </button>
+                        <button
+                          type="button"
+                          disabled={respondingId === item.id}
+                          onClick={() => handleRespondToShare(item.id, 'accept')}
+                          className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Terima File
+                        </button>
+                        <button
+                          type="button"
+                          disabled={respondingId === item.id}
+                          onClick={() => handleRespondToShare(item.id, 'decline')}
+                          className="px-3 py-1.5 text-xs font-semibold bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Tolak
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
           {scope === 'mine' && (
             <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap gap-3">
               <div className="flex-1 min-w-[200px] relative">
@@ -679,7 +873,20 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                             <FileText className="w-4 h-4 text-[#0B4EA2] shrink-0" />
                           )}
                           <div>
-                            <div className="font-semibold text-slate-900">{item.title}</div>
+                            <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
+                              <span>{item.title}</span>
+                              {scope === 'shared' && (
+                                <span
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
+                                    item.share_status === 'pending'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  }`}
+                                >
+                                  {item.share_status === 'pending' ? 'Menunggu Persetujuan' : 'Diterima'}
+                                </span>
+                              )}
+                            </div>
                             {item.file_name && <div className="text-xs text-slate-500 truncate max-w-[220px]">{item.file_name}</div>}
                             {item.notes && <div className="text-xs text-slate-400">{item.notes}</div>}
                           </div>
@@ -703,15 +910,38 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                           <button
                             type="button"
                             title="Pratinjau / Buka"
+                            aria-label={`Pratinjau ${item.title}`}
                             onClick={() => openPreview(item)}
                             className="p-1.5 text-slate-600 hover:text-[#0B4EA2] hover:bg-slate-100 rounded cursor-pointer"
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          {item.item_type === 'file' && (scope === 'mine' || item.can_download !== 0) && (
+                          {scope === 'shared' && item.share_status === 'pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={respondingId === item.id}
+                                onClick={() => handleRespondToShare(item.id, 'accept')}
+                                className="px-2 py-1 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer disabled:opacity-50"
+                              >
+                                Terima
+                              </button>
+                              <button
+                                type="button"
+                                disabled={respondingId === item.id}
+                                onClick={() => handleRespondToShare(item.id, 'decline')}
+                                className="px-2 py-1 text-[11px] font-semibold bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded cursor-pointer disabled:opacity-50"
+                              >
+                                Tolak
+                              </button>
+                            </>
+                          )}
+                          {item.item_type === 'file' &&
+                            (scope === 'mine' || (item.can_download !== 0 && item.share_status !== 'pending')) && (
                             <button
                               type="button"
                               title="Unduh file"
+                              aria-label={`Unduh ${item.title}`}
                               onClick={() =>
                                 downloadFileAuthenticated(
                                   `/api/private-drafts/files/${item.id}/content?download=1`,
@@ -726,18 +956,31 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                           {scope === 'mine' && (
                             <>
                               {!isInspectingOther && (
-                                <button
-                                  type="button"
-                                  title="Bagikan secara selektif"
-                                  onClick={() => openShareModal(item)}
-                                  className="p-1.5 text-slate-600 hover:text-emerald-700 hover:bg-slate-100 rounded cursor-pointer"
-                                >
-                                  <Share2 className="w-4 h-4" />
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    title="Kumpulkan ke Admin / Administrator"
+                                    aria-label={`Kumpulkan ${item.title} ke Admin`}
+                                    onClick={() => openSubmitToAdminModal(item)}
+                                    className="p-1.5 text-slate-600 hover:text-[#0B4EA2] hover:bg-sky-50 rounded cursor-pointer"
+                                  >
+                                    <Send className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Bagikan ke guru wali kelas / guru mapel"
+                                    aria-label={`Bagikan ${item.title}`}
+                                    onClick={() => openShareModal(item)}
+                                    className="p-1.5 text-slate-600 hover:text-emerald-700 hover:bg-slate-100 rounded cursor-pointer"
+                                  >
+                                    <Share2 className="w-4 h-4" />
+                                  </button>
+                                </>
                               )}
                               <button
                                 type="button"
                                 title="Ganti Nama / Ubah Detail"
+                                aria-label={`Ubah ${item.title}`}
                                 onClick={() => openEditItem(item)}
                                 className="p-1.5 text-slate-600 hover:text-[#0B4EA2] hover:bg-slate-100 rounded cursor-pointer"
                               >
@@ -746,6 +989,7 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                               <button
                                 type="button"
                                 title="Hapus file"
+                                aria-label={`Hapus ${item.title}`}
                                 onClick={() => setDeleteTarget(item)}
                                 className="p-1.5 text-slate-600 hover:text-red-600 hover:bg-red-50 rounded cursor-pointer"
                               >
@@ -1016,6 +1260,32 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                 <iframe src={previewUrl} title={previewItem.title} className="w-full h-[70vh] bg-white rounded border" />
               )}
             </div>
+            {previewItem.is_shared && previewItem.share_status === 'pending' && (
+              <div className="px-5 py-3 bg-amber-50 border-t border-amber-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-amber-900 font-medium">
+                  File ini dikirim oleh <strong>{previewItem.owner_name || 'Rekan Guru'}</strong>. Apakah Anda ingin menerimanya?
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={respondingId === previewItem.id}
+                    onClick={() => handleRespondToShare(previewItem.id, 'decline')}
+                    className="px-3 py-1.5 text-xs font-semibold bg-white border border-red-200 text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
+                  >
+                    Tolak File
+                  </button>
+                  <button
+                    type="button"
+                    disabled={respondingId === previewItem.id}
+                    onClick={() => handleRespondToShare(previewItem.id, 'accept')}
+                    className="px-3.5 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg flex items-center gap-1 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Terima File
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1026,21 +1296,30 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
           <div className="bg-white rounded-xl border border-slate-200 w-full max-w-lg p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="font-bold text-slate-900">Bagikan Draft Pribadi Secara Selektif</h3>
+                <h3 className="font-bold text-slate-900">Bagikan File ke Guru Wali Kelas / Guru Mapel</h3>
                 <p className="text-xs text-slate-500">{shareTarget.title}</p>
               </div>
-              <button type="button" onClick={() => setShareTarget(null)} className="p-1 text-slate-500 cursor-pointer">
+              <button
+                type="button"
+                aria-label="Tutup modal berbagi file"
+                onClick={() => setShareTarget(null)}
+                className="p-1 text-slate-500 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="space-y-2">
+            <p className="text-xs text-slate-600">
+              Penerima akan menerima notifikasi dan dapat melihat pratinjau berkas terlebih dahulu untuk memutuskan <strong>Terima</strong> atau <strong>Tolak</strong>.
+            </p>
+            <div className="space-y-2.5">
               <div className="flex gap-2">
                 <select
+                  aria-label="Pilih guru tujuan berbagi"
                   value={shareUserId}
                   onChange={(e) => setShareUserId(e.target.value)}
                   className="flex-1 px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
-                  <option value="">-- Pilih Pengguna Tujuan --</option>
+                  <option value="">-- Pilih Guru / Staf Tujuan --</option>
                   {shareCandidates.map((u) => (
                     <option key={u.id} value={u.id}>
                       {u.full_name} ({u.role_name})
@@ -1053,8 +1332,21 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                   onClick={handleAddShare}
                   className="px-4 py-2 text-xs font-semibold bg-[#0B4EA2] text-white rounded-lg cursor-pointer disabled:opacity-50"
                 >
-                  Bagikan
+                  Kirim
                 </button>
+              </div>
+              <div>
+                <label htmlFor="share-msg" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Pesan untuk Penerima (Opsional)
+                </label>
+                <input
+                  id="share-msg"
+                  type="text"
+                  value={shareMessage}
+                  onChange={(e) => setShareMessage(e.target.value)}
+                  placeholder="Contoh: Bu Fitri, mohon dicek dokumen ini ya."
+                  className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg"
+                />
               </div>
               <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
                 <input
@@ -1062,31 +1354,125 @@ export const PrivateDraftsPanel: React.FC<PrivateDraftsPanelProps> = ({ user, no
                   checked={shareCanDownload}
                   onChange={(e) => setShareCanDownload(e.target.checked)}
                 />
-                Izinkan penerima mengunduh berkas
+                Izinkan penerima mengunduh berkas setelah diterima
               </label>
             </div>
             <div className="border-t border-slate-200 pt-3 space-y-2 max-h-52 overflow-y-auto">
-              <div className="text-xs font-bold text-slate-700">Daftar Penerima Akses ({activeShares.length})</div>
+              <div className="text-xs font-bold text-slate-700">Daftar Penerima &amp; Status Persetujuan ({activeShares.length})</div>
               {activeShares.length === 0 ? (
                 <div className="text-xs text-slate-500">Belum dibagikan ke pengguna lain (bersifat privat penuh).</div>
               ) : (
-                activeShares.map((sh) => (
-                  <div key={sh.id} className="flex items-center justify-between text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
-                    <div>
-                      <span className="font-semibold text-slate-900">{sh.full_name}</span>
-                      <span className="ml-2 text-slate-500">{sh.role_name}</span>
+                activeShares.map((sh) => {
+                  const st = sh.status || 'accepted';
+                  const badgeCls =
+                    st === 'pending'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : st === 'declined'
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+                  const stLabel =
+                    st === 'pending'
+                      ? 'Menunggu Persetujuan'
+                      : st === 'declined'
+                        ? 'Ditolak'
+                        : 'Diterima';
+                  return (
+                    <div key={sh.id} className="flex items-center justify-between gap-2 text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-slate-900">{sh.full_name}</span>
+                          <span className="text-slate-500">({sh.role_name})</span>
+                          <span className={`px-1.5 py-0.5 text-[10px] font-semibold border rounded ${badgeCls}`}>
+                            {stLabel}
+                          </span>
+                        </div>
+                        {sh.message && (
+                          <div className="text-[11px] text-slate-500 mt-0.5 truncate">&ldquo;{sh.message}&rdquo;</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRevokeShare(sh.shared_with_user_id)}
+                        className="text-red-600 hover:underline font-semibold cursor-pointer shrink-0"
+                      >
+                        Cabut Akses
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRevokeShare(sh.shared_with_user_id)}
-                      className="text-red-600 hover:underline font-semibold cursor-pointer"
-                    >
-                      Cabut Akses
-                    </button>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Submit to Admin Modal */}
+      {submitAdminTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 w-full max-w-md p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-slate-900">Kumpulkan File ke Admin</h3>
+                <p className="text-xs text-slate-500">{submitAdminTarget.title}</p>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup modal kirim ke admin"
+                onClick={() => setSubmitAdminTarget(null)}
+                className="p-1 text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitToAdmin} className="space-y-3">
+              <div>
+                <label htmlFor="quick-admin-req" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Pilih Permintaan Admin (Opsional)
+                </label>
+                <select
+                  id="quick-admin-req"
+                  value={submitAdminReqId}
+                  onChange={(e) => setSubmitAdminReqId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">-- Kirim Mandiri ke Admin --</option>
+                  {openAdminRequests.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="quick-admin-note" className="block text-xs font-semibold text-slate-700 mb-1">
+                  Catatan untuk Admin (Opsional)
+                </label>
+                <input
+                  id="quick-admin-note"
+                  type="text"
+                  value={submitAdminNote}
+                  onChange={(e) => setSubmitAdminNote(e.target.value)}
+                  placeholder="Contoh: Modul ajar kelas 1C sudah lengkap."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setSubmitAdminTarget(null)}
+                  className="px-4 py-2 text-sm border border-slate-300 rounded-lg cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingToAdmin}
+                  className="px-4 py-2 text-sm font-semibold bg-[#0B4EA2] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {submittingToAdmin ? 'Mengirim...' : 'Kumpulkan ke Admin'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

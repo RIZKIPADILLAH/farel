@@ -26,6 +26,8 @@ import {
   DEFAULT_ROLES,
   ensureDatabaseSeeded,
   exportFullBackupPayload,
+  fileCollectionRequests,
+  fileCollectionSubmissions,
   getAllPrintTemplates,
   getAllSignatureSettings,
   getPublicSchoolInfo,
@@ -34,6 +36,7 @@ import {
   holidays,
   incomingLetters,
   isPrivilegedRole,
+  kumerGradeSheets,
   legerSheets,
   letterheads,
   letterTemplates,
@@ -45,6 +48,7 @@ import {
   mapSubjectAttendanceDoc,
   mapSubjectRow,
   mapTeacherRow,
+  notifications,
   outgoingLetters,
   printTemplates,
   privateDraftFiles,
@@ -67,12 +71,14 @@ import {
   buildAttendanceExcelBuffer,
   buildCustomAttendanceExcelBuffer,
   buildIndividualOrSemesterExcelBuffer,
+  buildKumerGradeExcelBuffer,
   buildLegerExcelBuffer,
   buildStudentImportTemplateBuffer,
   buildStudentsExportBuffer,
   buildSubjectAttendanceExcelBuffer,
   buildSubjectStudentDocExcelBuffer,
   parseAndValidateStudentExcel,
+  parseKumerImportExcel,
   parseLegerImportExcel,
 } from '../services/excelService.ts';
 import {
@@ -83,6 +89,7 @@ import {
 import {
   generateCustomAttendancePdf,
   generateIndividualOrSemesterPdf,
+  generateKumerGradePdf,
   generateLegerPdf,
   generateOutgoingLetterPdf,
   generateSubjectAttendancePdf,
@@ -133,9 +140,23 @@ import {
 import {
   canAccessPrivateDraftRecord,
   canInspectAllTeacherFiles,
+  canRespondToShare,
   TEACHER_IMPORTANT_FILE_CATEGORIES,
   validateTeacherFileUpload,
 } from '../utils/teacherFilesValidation.ts';
+import {
+  canAccessKumerGrades,
+  filterClassesForGradeScope,
+  formatKumerRomanClassName,
+  getSubjectsForGradeScope,
+  KUMER_SCORE_COLUMNS,
+  normalizeCustomSubjectInput,
+  normalizeKumerPaperSize,
+  resolveGradeTeacherScope,
+  sanitizeKumerScoreMap,
+  type GradeTeacherScope,
+  type KumerScoreMap,
+} from '../utils/kumerGradeLogic.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -226,7 +247,7 @@ export function createApiRouter(): Router {
                 res.json({
                   authenticated: true,
                   ...publicInfo,
-                  user: mapDbUserToAuthUser(dbUser),
+                  user: await buildAuthUserPayload(dbUser),
                   settings,
                 });
                 return;
@@ -271,7 +292,7 @@ export function createApiRouter(): Router {
               res.json({
                 authenticated: true,
                 ...publicInfo,
-                user: mapDbUserToAuthUser(dbUser),
+                user: await buildAuthUserPayload(dbUser),
                 settings,
               });
               return;
@@ -360,7 +381,7 @@ export function createApiRouter(): Router {
       res.json({
         ok: true,
         token,
-        user: mapDbUserToAuthUser(updatedUser),
+        user: await buildAuthUserPayload(updatedUser),
         settings,
       });
     } catch (err) {
@@ -413,7 +434,7 @@ export function createApiRouter(): Router {
       res.json({
         ok: true,
         token,
-        user: mapDbUserToAuthUser(updatedUser),
+        user: await buildAuthUserPayload(updatedUser),
         settings,
       });
     } catch (err) {
@@ -435,7 +456,7 @@ export function createApiRouter(): Router {
 
   router.post('/auth/session-verify', async (req: Request, res: Response) => {
     const settings = await getSettingsMap();
-    res.json({ ok: true, user: mapDbUserToAuthUser(req.user!.dbUser), settings });
+    res.json({ ok: true, user: await buildAuthUserPayload(req.user!.dbUser), settings });
   });
 
   router.post('/auth/logout', async (req: Request, res: Response) => {
@@ -3607,18 +3628,33 @@ export function createApiRouter(): Router {
       });
       return;
     }
-    const allUsers = await db.select().from(users);
+    const [allUsers, allStaff] = await Promise.all([
+      db.select().from(users),
+      db.select().from(teachersStaff),
+    ]);
     const activeTeachersAndStaff = allUsers
       .filter((u) => u.isActive !== 0)
       .sort((a, b) => a.fullName.localeCompare(b.fullName, 'id'))
-      .map((u) => ({
-        id: u.id,
-        uid: u.uid,
-        full_name: u.fullName,
-        role_name: u.roleName,
-        role_code: u.roleCode,
-        position: u.position,
-      }));
+      .map((u) => {
+        const st =
+          (u.teacherStaffId ? allStaff.find((t) => t.id === u.teacherStaffId) : undefined) ||
+          allStaff.find((t) => t.userId === u.id);
+        const uScope = resolveGradeTeacherScope({
+          roleCode: u.roleCode,
+          username: u.username,
+          position: u.position || st?.position || null,
+          assignedClassIds: u.assignedClassIds || st?.assignedClassIds || [],
+          teacherStaffCategory: st?.category || null,
+        });
+        return {
+          id: u.id,
+          uid: u.uid,
+          full_name: u.fullName,
+          role_name: mapScopeToRoleLabel(uScope, u.roleName),
+          role_code: u.roleCode,
+          position: u.position,
+        };
+      });
     res.json({ canInspectAll: true, owners: activeTeachersAndStaff });
   });
 
@@ -3803,31 +3839,64 @@ export function createApiRouter(): Router {
     const rows = await db.select().from(privateDraftFiles);
     const myId = req.user!.dbUser.id;
     const shared = rows
-      .filter((r) => r.ownerUid !== req.user!.uid && (r.shares || []).some((s) => Number(s.shared_with_user_id) === myId))
+      .filter((r) => {
+        if (r.ownerUid === req.user!.uid) return false;
+        const matchShare = (r.shares || []).find((s) => Number(s.shared_with_user_id) === myId);
+        if (!matchShare) return false;
+        const st = String(matchShare.status || 'accepted');
+        return st !== 'declined';
+      })
       .map((r) => {
         const matchShare = (r.shares || []).find((s) => Number(s.shared_with_user_id) === myId);
+        const shareStatus = (matchShare?.status ? String(matchShare.status) : 'accepted') as
+          | 'pending'
+          | 'accepted'
+          | 'declined';
         return {
           ...(r.data as Record<string, unknown>),
           id: r.id,
           is_shared: true,
+          share_status: shareStatus,
+          share_message: matchShare?.message ? String(matchShare.message) : null,
           can_download: matchShare?.can_download ?? 1,
           shares: r.shares || [],
         };
+      })
+      .sort((a, b) => {
+        if (a.share_status === 'pending' && b.share_status !== 'pending') return -1;
+        if (a.share_status !== 'pending' && b.share_status === 'pending') return 1;
+        return b.id - a.id;
       });
-    res.json({ items: shared, files: shared });
+    const pendingCount = shared.filter((s) => s.share_status === 'pending').length;
+    res.json({ items: shared, files: shared, pending_count: pendingCount });
   });
 
   router.get('/private-drafts/share-candidates', async (req: Request, res: Response) => {
-    const allUsers = await db.select().from(users);
+    const [allUsers, allStaff] = await Promise.all([
+      db.select().from(users),
+      db.select().from(teachersStaff),
+    ]);
     const candidates = allUsers
       .filter((u) => u.isActive !== 0 && u.id !== req.user!.dbUser.id)
       .sort((a, b) => a.fullName.localeCompare(b.fullName, 'id'))
-      .map((u) => ({
-        id: u.id,
-        full_name: u.fullName,
-        username: u.username,
-        role_name: u.roleName,
-      }));
+      .map((u) => {
+        const st =
+          (u.teacherStaffId ? allStaff.find((t) => t.id === u.teacherStaffId) : undefined) ||
+          allStaff.find((t) => t.userId === u.id);
+        const uScope = resolveGradeTeacherScope({
+          roleCode: u.roleCode,
+          username: u.username,
+          position: u.position || st?.position || null,
+          assignedClassIds: u.assignedClassIds || st?.assignedClassIds || [],
+          teacherStaffCategory: st?.category || null,
+        });
+        return {
+          id: u.id,
+          full_name: u.fullName,
+          username: u.username,
+          role_name: mapScopeToRoleLabel(uScope, u.roleName),
+        };
+      });
     res.json({ users: candidates });
   });
 
@@ -3904,6 +3973,11 @@ export function createApiRouter(): Router {
     }
     const d = existing.data as Record<string, unknown>;
     const isDownload = req.query.download === '1';
+    const mappedShares = (existing.shares || []).map((s) => ({
+      shared_with_user_id: Number(s.shared_with_user_id || 0),
+      can_download: s.can_download !== undefined ? Number(s.can_download) : undefined,
+      status: s.status ? String(s.status) : undefined,
+    }));
     const allowed = canAccessPrivateDraftRecord(
       {
         uid: req.user!.uid,
@@ -3914,15 +3988,19 @@ export function createApiRouter(): Router {
       {
         ownerUid: existing.ownerUid,
         ownerUserId: Number(d.owner_user_id || 0),
-        shares: (existing.shares || []).map((s) => ({
-          shared_with_user_id: Number(s.shared_with_user_id || 0),
-          can_download: s.can_download !== undefined ? Number(s.can_download) : undefined,
-        })),
+        shares: mappedShares,
       },
       isDownload ? 'download' : 'read',
     );
     if (!allowed) {
-      res.status(403).json({ error: 'Akses ditolak: Anda tidak memiliki izin membuka berkas ini.' });
+      const myPending = mappedShares.find(
+        (s) => s.shared_with_user_id === req.user!.dbUser.id && s.status === 'pending',
+      );
+      res.status(403).json({
+        error: myPending
+          ? 'Terima file terlebih dahulu sebelum mengunduh berkas ini.'
+          : 'Akses ditolak: Anda tidak memiliki izin membuka berkas ini.',
+      });
       return;
     }
 
@@ -4033,6 +4111,7 @@ export function createApiRouter(): Router {
         shares: (existing.shares || []).map((s) => ({
           shared_with_user_id: Number(s.shared_with_user_id || 0),
           can_download: s.can_download !== undefined ? Number(s.can_download) : undefined,
+          status: s.status ? String(s.status) : undefined,
         })),
       },
       'read',
@@ -4051,6 +4130,7 @@ export function createApiRouter(): Router {
       res.status(404).json({ error: 'Berkas tidak ditemukan.' });
       return;
     }
+    const existingData = existing.data as Record<string, unknown>;
     const allowed = canAccessPrivateDraftRecord(
       {
         uid: req.user!.uid,
@@ -4058,7 +4138,7 @@ export function createApiRouter(): Router {
         roleCode: req.user!.dbUser.roleCode,
         permissions: req.user!.dbUser.permissions || [],
       },
-      { ownerUid: existing.ownerUid, ownerUserId: Number((existing.data as Record<string, unknown>).owner_user_id || 0) },
+      { ownerUid: existing.ownerUid, ownerUserId: Number(existingData.owner_user_id || 0) },
       'write',
     );
     if (!allowed) {
@@ -4072,6 +4152,7 @@ export function createApiRouter(): Router {
       return;
     }
     const now = getJakartaNowISO();
+    const shareMessage = req.body.message ? String(req.body.message).trim() : null;
     const currentShares = existing.shares || [];
     const nextShares = [
       ...currentShares.filter((s) => Number(s.shared_with_user_id) !== targetUserId),
@@ -4082,11 +4163,102 @@ export function createApiRouter(): Router {
         username: targetUser.username,
         role_name: targetUser.roleName,
         can_download: req.body.can_download === 0 || req.body.can_download === false ? 0 : 1,
+        status: 'pending',
+        message: shareMessage,
         created_at: now,
+        responded_at: null,
       },
     ];
     await db.update(privateDraftFiles).set({ shares: nextShares, updatedAt: now }).where(eq(privateDraftFiles.id, id));
-    res.json({ ok: true, shares: nextShares });
+
+    const fileTitle = String(existingData.title || existingData.file_name || 'Dokumen');
+    await db.insert(notifications).values({
+      recipientUserId: targetUser.id,
+      senderUserId: req.user!.dbUser.id,
+      senderName: req.user!.dbUser.fullName,
+      type: 'file_share_request',
+      title: 'File Baru Dibagikan ke Anda',
+      message: `${req.user!.dbUser.fullName} mengirim file "${fileTitle}" kepada Anda.${shareMessage ? ` Pesan: "${shareMessage}".` : ''} Silakan tinjau untuk menerima atau menolak.`,
+      linkModule: 'teacher-files',
+      entityId: id,
+      isRead: 0,
+      createdAt: now,
+    });
+
+    await appendActivityLog({
+      user: req.user,
+      module: 'File Penting Guru',
+      action: `Mengirim permintaan berbagi file "${fileTitle}" ke ${targetUser.fullName}`,
+    });
+
+    res.json({
+      ok: true,
+      shares: nextShares,
+      message: `Permintaan berbagi dikirim ke ${targetUser.fullName} (menunggu persetujuan penerima).`,
+    });
+  });
+
+  router.post('/private-drafts/files/:id/respond', async (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const decision = req.body?.decision === 'decline' ? 'declined' : req.body?.decision === 'accept' ? 'accepted' : null;
+    if (!decision) {
+      res.status(400).json({ error: 'Keputusan harus bernilai "accept" atau "decline".' });
+      return;
+    }
+    const existing = (await db.select().from(privateDraftFiles).where(eq(privateDraftFiles.id, id)).limit(1))[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Berkas tidak ditemukan.' });
+      return;
+    }
+    const currentShares = (existing.shares || []).map((s) => ({
+      ...s,
+      shared_with_user_id: Number(s.shared_with_user_id || 0),
+    }));
+    if (!canRespondToShare(req.user!.dbUser.id, currentShares)) {
+      res.status(403).json({ error: 'Anda tidak terdaftar sebagai penerima file ini.' });
+      return;
+    }
+
+    const now = getJakartaNowISO();
+    const nextShares = currentShares.map((s) =>
+      s.shared_with_user_id === req.user!.dbUser.id
+        ? { ...s, status: decision, responded_at: now }
+        : s,
+    );
+    await db.update(privateDraftFiles).set({ shares: nextShares, updatedAt: now }).where(eq(privateDraftFiles.id, id));
+
+    const existingData = existing.data as Record<string, unknown>;
+    const fileTitle = String(existingData.title || existingData.file_name || 'Dokumen');
+    const ownerUserId = Number(existingData.owner_user_id || 0);
+    if (ownerUserId > 0 && ownerUserId !== req.user!.dbUser.id) {
+      await db.insert(notifications).values({
+        recipientUserId: ownerUserId,
+        senderUserId: req.user!.dbUser.id,
+        senderName: req.user!.dbUser.fullName,
+        type: 'file_share_response',
+        title: decision === 'accepted' ? 'File Dibagikan Diterima' : 'File Dibagikan Ditolak',
+        message: `${req.user!.dbUser.fullName} telah ${decision === 'accepted' ? 'menerima' : 'menolak'} file "${fileTitle}" yang Anda bagikan.`,
+        linkModule: 'teacher-files',
+        entityId: id,
+        isRead: 0,
+        createdAt: now,
+      });
+    }
+
+    await appendActivityLog({
+      user: req.user,
+      module: 'File Penting Guru',
+      action: `${decision === 'accepted' ? 'Menerima' : 'Menolak'} file dibagikan "${fileTitle}"`,
+    });
+
+    res.json({
+      ok: true,
+      status: decision,
+      message:
+        decision === 'accepted'
+          ? `File "${fileTitle}" diterima dan kini tersedia di daftar file dibagikan.`
+          : `File "${fileTitle}" ditolak.`,
+    });
   });
 
   router.delete('/private-drafts/files/:id/shares/:userId', async (req: Request, res: Response) => {
@@ -4495,6 +4667,1379 @@ export function createApiRouter(): Router {
       res.json({ ok: true, message: 'Pemulihan seluruh database berhasil dan tersimpan permanen.' });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // DAFTAR NILAI KURIKULUM MERDEKA (KUMER) & MAPEL BERBASIS PERAN + MAPEL KUSTOM
+  // ============================================================================
+  async function resolveActorGradeContext(dbUser: {
+    id: number;
+    roleCode: string;
+    username: string;
+    position?: string | null;
+    assignedClassIds?: number[];
+    teacherStaffId?: number | null;
+  }): Promise<{ scope: GradeTeacherScope; assignedClassIds: number[] }> {
+    const allStaff = await db.select().from(teachersStaff);
+    const matchedStaff =
+      (dbUser.teacherStaffId ? allStaff.find((t) => t.id === dbUser.teacherStaffId) : undefined) ||
+      allStaff.find((t) => t.userId === dbUser.id);
+    const effectiveAssignedClassIds =
+      Array.isArray(dbUser.assignedClassIds) && dbUser.assignedClassIds.length > 0
+        ? dbUser.assignedClassIds
+        : matchedStaff?.assignedClassIds || [];
+    const scope = resolveGradeTeacherScope({
+      roleCode: dbUser.roleCode,
+      username: dbUser.username,
+      position: dbUser.position || matchedStaff?.position || null,
+      assignedClassIds: effectiveAssignedClassIds,
+      teacherStaffCategory: matchedStaff?.category || null,
+    });
+    return { scope, assignedClassIds: effectiveAssignedClassIds };
+  }
+
+  async function resolveActorTeacherScope(dbUser: {
+    id: number;
+    roleCode: string;
+    username: string;
+    position?: string | null;
+    assignedClassIds?: number[];
+    teacherStaffId?: number | null;
+  }): Promise<GradeTeacherScope> {
+    const ctx = await resolveActorGradeContext(dbUser);
+    return ctx.scope;
+  }
+
+  async function buildAuthUserPayload(dbUser: Parameters<typeof mapDbUserToAuthUser>[0]) {
+    const mapped = mapDbUserToAuthUser(dbUser);
+    const ctx = await resolveActorGradeContext(dbUser);
+    return {
+      ...mapped,
+      assignedClassIds: ctx.assignedClassIds.length > 0 ? ctx.assignedClassIds : mapped.assignedClassIds,
+      grade_teacher_scope: ctx.scope,
+      can_access_kumer_grades: canAccessKumerGrades(ctx.scope),
+    };
+  }
+
+  async function assertKumerClassAccess(params: {
+    scope: GradeTeacherScope;
+    assignedClassIds: number[];
+    requestedClassId: number;
+  }): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    if (!canAccessKumerGrades(params.scope)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Fitur Daftar Nilai Kurikulum Merdeka hanya dapat diakses oleh Guru Wali Kelas dan Guru Mata Pelajaran.',
+      };
+    }
+    const clsRows = await db.select().from(classes);
+    const activeCls = clsRows.filter((c) => c.isArchived !== 1);
+    const allowedCls = filterClassesForGradeScope({
+      classes: activeCls,
+      scope: params.scope,
+      assignedClassIds: params.assignedClassIds,
+    });
+    if (allowedCls.length === 0) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Akun Anda belum memiliki kelas ampu untuk Daftar Nilai Kurikulum Merdeka.',
+      };
+    }
+    if (!allowedCls.some((c) => c.id === params.requestedClassId)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Anda hanya dapat membuka dan mengisi Daftar Nilai Kurikulum Merdeka untuk kelas yang Anda ampu.',
+      };
+    }
+    return { ok: true };
+  }
+
+  function isAdminCollectorActor(dbUser: {
+    roleCode: string;
+    username: string;
+    permissions?: string[];
+    assignedClassIds?: number[];
+  }): boolean {
+    if (dbUser.roleCode === 'admin') return true;
+    const perms = dbUser.permissions || [];
+    if (perms.includes('users.manage')) return true;
+    const isHomeroomQuirk = /^kelas/i.test(dbUser.username || '') && (dbUser.assignedClassIds || []).length > 0;
+    if (isHomeroomQuirk) return false;
+    if (dbUser.roleCode === 'staf' && perms.includes('archives.manage')) return true;
+    if (dbUser.roleCode === 'kepala_sekolah') return true;
+    return false;
+  }
+
+  router.get('/grades/options', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const [gradeCtx, ayRows, clsRows, subjRows, studentRows] = await Promise.all([
+        resolveActorGradeContext(actor),
+        db.select().from(academicYears),
+        db.select().from(classes),
+        db.select().from(subjects),
+        db.select().from(students),
+      ]);
+      const teacherScope = gradeCtx.scope;
+      if (!canAccessKumerGrades(teacherScope)) {
+        res.status(403).json({
+          error: 'Fitur Daftar Nilai Kurikulum Merdeka hanya dapat diakses oleh Guru Wali Kelas dan Guru Mata Pelajaran.',
+        });
+        return;
+      }
+
+      const activeStudentCountByClass = new Map<number, number>();
+      for (const s of studentRows) {
+        if (!s.classId || (s.status && s.status.trim().toLowerCase() !== 'aktif')) continue;
+        activeStudentCountByClass.set(s.classId, (activeStudentCountByClass.get(s.classId) || 0) + 1);
+      }
+
+      const activeClasses = clsRows
+        .filter((c) => c.isArchived !== 1)
+        .sort((a, b) => a.gradeLevel - b.gradeLevel || a.name.localeCompare(b.name, 'id', { numeric: true }))
+        .map((c) => ({
+          ...mapClassRow(c),
+          student_count: activeStudentCountByClass.get(c.id) ?? 0,
+        }));
+
+      const allowedClasses = filterClassesForGradeScope({
+        classes: activeClasses,
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+      });
+
+      const subjectsList = getSubjectsForGradeScope({
+        scope: teacherScope,
+        userId: actor.id,
+        customSubjects: subjRows,
+      });
+
+      const assignedIds = gradeCtx.assignedClassIds;
+      const defaultClassId =
+        allowedClasses.find((c) => assignedIds.includes(c.id))?.id || allowedClasses[0]?.id || 0;
+
+      res.json({
+        teacher_scope: teacherScope,
+        assigned_class_ids: assignedIds,
+        default_class_id: defaultClassId,
+        academic_years: ayRows.map(mapAcademicYearRow),
+        classes: allowedClasses,
+        subjects: subjectsList,
+        kumer_columns: KUMER_SCORE_COLUMNS,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post('/grades/subjects', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const normalized = normalizeCustomSubjectInput({
+        name: String(req.body?.name || ''),
+        code: req.body?.code ? String(req.body.code) : undefined,
+      });
+      if (!normalized.valid) {
+        res.status(400).json({ error: normalized.error });
+        return;
+      }
+      const [teacherScope, subjRows] = await Promise.all([
+        resolveActorTeacherScope(actor),
+        db.select().from(subjects),
+      ]);
+      if (!canAccessKumerGrades(teacherScope)) {
+        res.status(403).json({
+          error: 'Fitur Daftar Nilai Kurikulum Merdeka hanya dapat diakses oleh Guru Wali Kelas dan Guru Mata Pelajaran.',
+        });
+        return;
+      }
+      const visible = getSubjectsForGradeScope({
+        scope: teacherScope,
+        userId: actor.id,
+        customSubjects: subjRows,
+      });
+      const dup = visible.find(
+        (s) =>
+          s.code.toUpperCase() === normalized.code.toUpperCase() ||
+          s.name.trim().toLowerCase() === normalized.name.trim().toLowerCase(),
+      );
+      if (dup) {
+        res.status(400).json({
+          error: `Mata pelajaran "${normalized.name}" atau kode "${normalized.code}" sudah tersedia pada daftar Anda.`,
+        });
+        return;
+      }
+
+      const now = getJakartaNowISO();
+      const [ins] = await db
+        .insert(subjects)
+        .values({
+          code: normalized.code,
+          name: normalized.name,
+          category: 'Kustom Guru',
+          roleScope: 'custom',
+          ownerUserId: actor.id,
+          isActive: 1,
+          updatedAt: now,
+        })
+        .returning();
+
+      await appendActivityLog({
+        user: req.user,
+        module: 'Daftar Nilai Kumer',
+        action: `Menambahkan mata pelajaran sendiri: ${ins.name} (${ins.code})`,
+      });
+
+      res.status(201).json({
+        ok: true,
+        subject: {
+          id: ins.id,
+          code: ins.code,
+          name: ins.name,
+          roleScope: 'custom',
+          isCustom: true,
+          ownerUserId: ins.ownerUserId,
+        },
+        message: `Mata pelajaran "${ins.name}" berhasil ditambahkan.`,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.delete('/grades/subjects/:id', async (req: Request, res: Response) => {
+    try {
+      const actorScope = await resolveActorTeacherScope(req.user!.dbUser);
+      if (!canAccessKumerGrades(actorScope)) {
+        res.status(403).json({
+          error: 'Fitur Daftar Nilai Kurikulum Merdeka hanya dapat diakses oleh Guru Wali Kelas dan Guru Mata Pelajaran.',
+        });
+        return;
+      }
+      const id = Number(req.params.id);
+      const existing = (await db.select().from(subjects).where(eq(subjects.id, id)).limit(1))[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+        return;
+      }
+      const isAdmin = isAdminCollectorActor(req.user!.dbUser);
+      if (existing.roleScope !== 'custom' && !isAdmin) {
+        res.status(403).json({ error: 'Mata pelajaran bawaan hanya dapat dihapus oleh Administrator.' });
+        return;
+      }
+      if (existing.ownerUserId && existing.ownerUserId !== req.user!.dbUser.id && !isAdmin) {
+        res.status(403).json({ error: 'Anda hanya dapat menghapus mata pelajaran yang Anda buat sendiri.' });
+        return;
+      }
+      await db.delete(subjects).where(eq(subjects.id, id));
+      res.json({ ok: true, message: `Mata pelajaran "${existing.name}" berhasil dihapus.` });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  async function resolveOrCreateKumerSheet(params: {
+    ayId: number;
+    semester: 'Ganjil' | 'Genap';
+    classId: number;
+    subjectKey: string;
+    subjectName: string;
+    actorUser: {
+      id: number;
+      fullName: string;
+      nip: string | null;
+    };
+    teacherScope: GradeTeacherScope;
+  }) {
+    const [allSheets, clsRows, ayRows, stuRows] = await Promise.all([
+      db.select().from(kumerGradeSheets),
+      db.select().from(classes),
+      db.select().from(academicYears),
+      db.select().from(students),
+    ]);
+
+    const cls = clsRows.find((c) => c.id === params.classId) || clsRows[0];
+    const ay = ayRows.find((a) => a.id === params.ayId) || ayRows.find((a) => a.isActive === 1) || ayRows[0];
+    const cleanKey = (params.subjectKey || 'MAPEL').trim().toUpperCase();
+    const cleanSubjectName = (params.subjectName || cleanKey).trim();
+
+    let row = allSheets.find(
+      (s) =>
+        s.academicYearId === (ay?.id || params.ayId) &&
+        s.semester === params.semester &&
+        s.classId === (cls?.id || params.classId) &&
+        s.subjectKey.toUpperCase() === cleanKey,
+    );
+
+    const now = getJakartaNowISO();
+    if (!row) {
+      let defaultTeacherName = '';
+      let defaultTeacherNip = '';
+      let defaultRoleLabel = 'Wali Kelas';
+
+      if (params.teacherScope === 'guru_mapel') {
+        defaultTeacherName = params.actorUser.fullName;
+        defaultTeacherNip = params.actorUser.nip || '';
+        defaultRoleLabel = 'Guru Mata Pelajaran';
+      } else if (cls?.homeroomTeacher && !/^wali kelas\s+/i.test(cls.homeroomTeacher.trim())) {
+        defaultTeacherName = cls.homeroomTeacher.trim();
+        defaultTeacherNip = cls.homeroomNip || '';
+        defaultRoleLabel = 'Wali Kelas';
+      } else if (params.teacherScope === 'guru_kelas') {
+        defaultTeacherName = params.actorUser.fullName;
+        defaultTeacherNip = params.actorUser.nip || '';
+        defaultRoleLabel = 'Wali Kelas';
+      }
+
+      [row] = await db
+        .insert(kumerGradeSheets)
+        .values({
+          academicYearId: ay?.id || params.ayId,
+          semester: params.semester,
+          classId: cls?.id || params.classId,
+          subjectKey: cleanKey,
+          subjectName: cleanSubjectName,
+          teacherUserId: params.actorUser.id,
+          teacherName: defaultTeacherName,
+          teacherNip: defaultTeacherNip,
+          teacherRoleLabel: defaultRoleLabel,
+          data: {
+            document_date: '',
+            notes: '',
+            entries: {},
+          },
+          updatedAt: now,
+        })
+        .returning();
+    } else if (cleanSubjectName && row.subjectName !== cleanSubjectName) {
+      [row] = await db
+        .update(kumerGradeSheets)
+        .set({ subjectName: cleanSubjectName, updatedAt: now })
+        .where(eq(kumerGradeSheets.id, row.id))
+        .returning();
+    }
+
+    const clsStudents = stuRows
+      .filter((s) => s.classId === (cls?.id || params.classId) && s.status.toLowerCase() === 'aktif')
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, 'id'));
+
+    const d = (row.data || {}) as Record<string, unknown>;
+    const rawEntries = (d.entries && typeof d.entries === 'object' ? d.entries : {}) as Record<string, unknown>;
+
+    return {
+      row,
+      rawData: d,
+      sheet: {
+        id: row.id,
+        academic_year_id: row.academicYearId,
+        academic_year_name: ay?.name || '2026/2027',
+        semester: (row.semester === 'Genap' ? 'Genap' : 'Ganjil') as 'Ganjil' | 'Genap',
+        class_id: row.classId,
+        class_name: cls?.name || '-',
+        roman_class_name: formatKumerRomanClassName(cls?.name || '-'),
+        subject_key: row.subjectKey,
+        subject_name: row.subjectName,
+        teacher_user_id: row.teacherUserId ?? null,
+        teacher_name: row.teacherName || '',
+        teacher_nip: row.teacherNip || '',
+        teacher_role_label: row.teacherRoleLabel || 'Wali Kelas',
+        document_date: String(d.document_date || ''),
+        notes: String(d.notes || ''),
+        updated_at: row.updatedAt,
+      },
+      entries: clsStudents.map((st) => ({
+        student_id: st.id,
+        nis: st.nis,
+        nisn: st.nisn,
+        full_name: st.fullName,
+        gender: st.gender,
+        scores: sanitizeKumerScoreMap(rawEntries[String(st.id)]),
+      })),
+    };
+  }
+
+  router.get('/grades/sheet', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const gradeCtx = await resolveActorGradeContext(actor);
+      const teacherScope = gradeCtx.scope;
+      const ayId = Number(req.query.academic_year_id || 1);
+      const semester = req.query.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const classId = Number(req.query.class_id || 0);
+      const accessCheck = await assertKumerClassAccess({
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+        requestedClassId: classId,
+      });
+      if (!accessCheck.ok) {
+        res.status(accessCheck.status).json({ error: accessCheck.error });
+        return;
+      }
+      const subjectKey = String(req.query.subject_key || 'PAI');
+      const subjectName = String(req.query.subject_name || 'Pendidikan Agama Islam');
+      const resolved = await resolveOrCreateKumerSheet({
+        ayId,
+        semester,
+        classId,
+        subjectKey,
+        subjectName,
+        actorUser: actor,
+        teacherScope,
+      });
+      res.json({ sheet: resolved.sheet, entries: resolved.entries });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.put('/grades/sheet/meta', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const gradeCtx = await resolveActorGradeContext(actor);
+      const teacherScope = gradeCtx.scope;
+      const b = req.body as Record<string, unknown>;
+      const ayId = Number(b.academic_year_id || 1);
+      const semester = b.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const classId = Number(b.class_id || 0);
+      const accessCheck = await assertKumerClassAccess({
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+        requestedClassId: classId,
+      });
+      if (!accessCheck.ok) {
+        res.status(accessCheck.status).json({ error: accessCheck.error });
+        return;
+      }
+      const subjectKey = String(b.subject_key || 'PAI');
+      const subjectName = String(b.subject_name || subjectKey);
+      const resolved = await resolveOrCreateKumerSheet({
+        ayId,
+        semester,
+        classId,
+        subjectKey,
+        subjectName,
+        actorUser: actor,
+        teacherScope,
+      });
+      const now = getJakartaNowISO();
+      const nextData = {
+        ...resolved.rawData,
+        document_date: b.document_date !== undefined ? String(b.document_date) : resolved.rawData.document_date || '',
+        notes: b.notes !== undefined ? String(b.notes) : resolved.rawData.notes || '',
+      };
+      await db
+        .update(kumerGradeSheets)
+        .set({
+          teacherName: b.teacher_name !== undefined ? String(b.teacher_name) : resolved.row.teacherName,
+          teacherNip: b.teacher_nip !== undefined ? String(b.teacher_nip) : resolved.row.teacherNip,
+          teacherRoleLabel: b.teacher_role_label !== undefined ? String(b.teacher_role_label) : resolved.row.teacherRoleLabel,
+          data: nextData,
+          updatedAt: now,
+        })
+        .where(eq(kumerGradeSheets.id, resolved.row.id));
+
+      const refreshed = await resolveOrCreateKumerSheet({
+        ayId,
+        semester,
+        classId,
+        subjectKey,
+        subjectName,
+        actorUser: actor,
+        teacherScope,
+      });
+      res.json({ ok: true, sheet: refreshed.sheet, entries: refreshed.entries, message: 'Identitas format nilai berhasil disimpan.' });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.put('/grades/entries', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const gradeCtx = await resolveActorGradeContext(actor);
+      const teacherScope = gradeCtx.scope;
+      const b = req.body as Record<string, unknown>;
+      const ayId = Number(b.academic_year_id || 1);
+      const semester = b.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const classId = Number(b.class_id || 0);
+      const accessCheck = await assertKumerClassAccess({
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+        requestedClassId: classId,
+      });
+      if (!accessCheck.ok) {
+        res.status(accessCheck.status).json({ error: accessCheck.error });
+        return;
+      }
+      const subjectKey = String(b.subject_key || 'PAI');
+      const subjectName = String(b.subject_name || subjectKey);
+      const resolved = await resolveOrCreateKumerSheet({
+        ayId,
+        semester,
+        classId,
+        subjectKey,
+        subjectName,
+        actorUser: actor,
+        teacherScope,
+      });
+      const entriesMap: Record<string, KumerScoreMap> = {
+        ...((resolved.rawData.entries as Record<string, KumerScoreMap>) || {}),
+      };
+      if (Array.isArray(b.entries)) {
+        for (const item of b.entries as Array<Record<string, unknown>>) {
+          const sid = Number(item.student_id);
+          if (!Number.isFinite(sid) || sid <= 0) continue;
+          entriesMap[String(sid)] = sanitizeKumerScoreMap(item.scores);
+        }
+      }
+      const now = getJakartaNowISO();
+      await db
+        .update(kumerGradeSheets)
+        .set({
+          data: {
+            ...resolved.rawData,
+            entries: entriesMap,
+          },
+          updatedAt: now,
+        })
+        .where(eq(kumerGradeSheets.id, resolved.row.id));
+
+      await appendActivityLog({
+        user: req.user,
+        module: 'Daftar Nilai Kumer',
+        action: `Menyimpan nilai ${resolved.sheet.subject_name} kelas ${resolved.sheet.class_name}`,
+      });
+
+      res.json({ ok: true, message: 'Daftar nilai Kurikulum Merdeka berhasil disimpan.' });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.get('/grades/export-pdf', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const gradeCtx = await resolveActorGradeContext(actor);
+      const teacherScope = gradeCtx.scope;
+      const ayId = Number(req.query.academic_year_id || 1);
+      const semester = req.query.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const classId = Number(req.query.class_id || 0);
+      const accessCheck = await assertKumerClassAccess({
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+        requestedClassId: classId,
+      });
+      if (!accessCheck.ok) {
+        res.status(accessCheck.status).json({ error: accessCheck.error });
+        return;
+      }
+      const subjectKey = String(req.query.subject_key || 'PAI');
+      const subjectName = String(req.query.subject_name || subjectKey);
+      const paperSize = normalizeKumerPaperSize(req.query.paper_size as string);
+      const [resolved, settings] = await Promise.all([
+        resolveOrCreateKumerSheet({
+          ayId,
+          semester,
+          classId,
+          subjectKey,
+          subjectName,
+          actorUser: actor,
+          teacherScope,
+        }),
+        getSettingsMap(),
+      ]);
+
+      const buf = await generateKumerGradePdf(
+        {
+          academicYearName: resolved.sheet.academic_year_name,
+          semester: resolved.sheet.semester,
+          className: resolved.sheet.class_name,
+          subjectName: resolved.sheet.subject_name,
+          teacherName: resolved.sheet.teacher_name,
+          teacherNip: resolved.sheet.teacher_nip,
+          teacherRoleLabel: resolved.sheet.teacher_role_label,
+          documentDate: resolved.sheet.document_date || undefined,
+          paperSize,
+          rows: resolved.entries,
+        },
+        settings,
+      );
+      const inline = req.query.inline === '1';
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `${inline ? 'inline' : 'attachment'}; filename="Daftar_Nilai_Kumer_${resolved.sheet.subject_key}_${resolved.sheet.class_name}_Portrait_${paperSize}.pdf"`,
+      );
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.get('/grades/export-excel', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const gradeCtx = await resolveActorGradeContext(actor);
+      const teacherScope = gradeCtx.scope;
+      const ayId = Number(req.query.academic_year_id || 1);
+      const semester = req.query.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const classId = Number(req.query.class_id || 0);
+      const accessCheck = await assertKumerClassAccess({
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+        requestedClassId: classId,
+      });
+      if (!accessCheck.ok) {
+        res.status(accessCheck.status).json({ error: accessCheck.error });
+        return;
+      }
+      const subjectKey = String(req.query.subject_key || 'PAI');
+      const subjectName = String(req.query.subject_name || subjectKey);
+      const paperSize = normalizeKumerPaperSize(req.query.paper_size as string);
+      const [resolved, settings] = await Promise.all([
+        resolveOrCreateKumerSheet({
+          ayId,
+          semester,
+          classId,
+          subjectKey,
+          subjectName,
+          actorUser: actor,
+          teacherScope,
+        }),
+        getSettingsMap(),
+      ]);
+
+      const buf = await buildKumerGradeExcelBuffer({
+        academicYearName: resolved.sheet.academic_year_name,
+        semester: resolved.sheet.semester,
+        className: resolved.sheet.class_name,
+        subjectName: resolved.sheet.subject_name,
+        teacherName: resolved.sheet.teacher_name,
+        teacherNip: resolved.sheet.teacher_nip,
+        teacherRoleLabel: resolved.sheet.teacher_role_label,
+        documentDate: resolved.sheet.document_date || undefined,
+        paperSize,
+        rows: resolved.entries,
+        settings,
+      });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="Daftar_Nilai_Kumer_${resolved.sheet.subject_key}_${resolved.sheet.class_name}_Portrait_${paperSize}.xlsx"`,
+      );
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post('/grades/import-excel', upload.single('file'), async (req: Request, res: Response) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: 'Pilih file Excel Daftar Nilai Kumer (.xlsx).' });
+        return;
+      }
+      const actor = req.user!.dbUser;
+      const gradeCtx = await resolveActorGradeContext(actor);
+      const teacherScope = gradeCtx.scope;
+      const ayId = Number(req.body.academic_year_id || 1);
+      const semester = req.body.semester === 'Genap' ? 'Genap' : 'Ganjil';
+      const classId = Number(req.body.class_id || 0);
+      const accessCheck = await assertKumerClassAccess({
+        scope: teacherScope,
+        assignedClassIds: gradeCtx.assignedClassIds,
+        requestedClassId: classId,
+      });
+      if (!accessCheck.ok) {
+        res.status(accessCheck.status).json({ error: accessCheck.error });
+        return;
+      }
+      const subjectKey = String(req.body.subject_key || 'PAI');
+      const subjectName = String(req.body.subject_name || subjectKey);
+      const resolved = await resolveOrCreateKumerSheet({
+        ayId,
+        semester,
+        classId,
+        subjectKey,
+        subjectName,
+        actorUser: actor,
+        teacherScope,
+      });
+
+      const parsed = await parseKumerImportExcel(req.file.buffer);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error || 'Format Excel tidak valid.' });
+        return;
+      }
+
+      const entriesMap: Record<string, KumerScoreMap> = {
+        ...((resolved.rawData.entries as Record<string, KumerScoreMap>) || {}),
+      };
+      const skipped: string[] = [];
+      let matched = 0;
+      for (const r of parsed.rows) {
+        const stu = resolved.entries.find(
+          (st) => (r.nis && st.nis === r.nis) || (r.full_name && st.full_name.toLowerCase() === r.full_name.toLowerCase()),
+        );
+        if (!stu) {
+          skipped.push(`Baris ${r.rowNumber}: ${r.full_name || r.nis}`);
+          continue;
+        }
+        entriesMap[String(stu.student_id)] = {
+          ...(entriesMap[String(stu.student_id)] || {}),
+          ...r.scores,
+        };
+        matched++;
+      }
+
+      const now = getJakartaNowISO();
+      await db
+        .update(kumerGradeSheets)
+        .set({
+          data: {
+            ...resolved.rawData,
+            entries: entriesMap,
+          },
+          updatedAt: now,
+        })
+        .where(eq(kumerGradeSheets.id, resolved.row.id));
+
+      res.json({
+        ok: true,
+        matched,
+        skipped_rows: skipped,
+        message: `${matched} baris nilai siswa berhasil diimpor.`,
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // NOTIFIKASI PENGGUNA (CONSENT BERBAGI FILE & PENGUMPULAN FILE)
+  // ============================================================================
+  router.get('/notifications', async (req: Request, res: Response) => {
+    try {
+      const myId = req.user!.dbUser.id;
+      const rows = await db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.recipientUserId, myId))
+        .orderBy(desc(notifications.id))
+        .limit(40);
+      const items = rows.map((n) => ({
+        id: n.id,
+        recipient_user_id: n.recipientUserId,
+        sender_user_id: n.senderUserId,
+        sender_name: n.senderName,
+        type: n.type,
+        title: n.title,
+        message: n.message,
+        link_module: n.linkModule,
+        entity_id: n.entityId,
+        is_read: n.isRead,
+        created_at: n.createdAt,
+      }));
+      const unreadCount = items.filter((i) => i.is_read === 0).length;
+      res.json({ items, unread_count: unreadCount });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post('/notifications/:id/read', async (req: Request, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      const existing = (await db.select().from(notifications).where(eq(notifications.id, id)).limit(1))[0];
+      if (!existing || existing.recipientUserId !== req.user!.dbUser.id) {
+        res.status(404).json({ error: 'Notifikasi tidak ditemukan.' });
+        return;
+      }
+      await db.update(notifications).set({ isRead: 1 }).where(eq(notifications.id, id));
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post('/notifications/read-all', async (req: Request, res: Response) => {
+    try {
+      await db
+        .update(notifications)
+        .set({ isRead: 1 })
+        .where(eq(notifications.recipientUserId, req.user!.dbUser.id));
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // PENGUMPULAN FILE KE ADMIN / ADMINISTRATOR
+  // ============================================================================
+  function mapScopeToRoleLabel(scope: GradeTeacherScope, roleName: string): string {
+    if (scope === 'admin') return 'Administrator';
+    if (scope === 'kepala_sekolah') return 'Kepala Sekolah';
+    if (scope === 'guru_kelas') return 'Guru Wali Kelas';
+    if (scope === 'guru_mapel') return 'Guru Mata Pelajaran';
+    return roleName || 'Staf Administrasi';
+  }
+
+  function requestMatchesTeacherScope(
+    reqRow: typeof fileCollectionRequests.$inferSelect,
+    userId: number,
+    scope: GradeTeacherScope,
+  ): boolean {
+    if (reqRow.targetAudience === 'all') return true;
+    if (reqRow.targetAudience === 'selected') {
+      return Array.isArray(reqRow.targetUserIds) && reqRow.targetUserIds.includes(userId);
+    }
+    return reqRow.targetAudience === scope;
+  }
+
+  router.get('/file-collections/meta', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const isCollector = isAdminCollectorActor(actor);
+      const scope = await resolveActorTeacherScope(actor);
+      const [allUsers, allStaff] = await Promise.all([
+        db.select().from(users),
+        db.select().from(teachersStaff),
+      ]);
+
+      const userDirectory = allUsers
+        .filter((u) => u.isActive !== 0)
+        .sort((a, b) => a.fullName.localeCompare(b.fullName, 'id'))
+        .map((u) => {
+          const st =
+            (u.teacherStaffId ? allStaff.find((t) => t.id === u.teacherStaffId) : undefined) ||
+            allStaff.find((t) => t.userId === u.id);
+          const uScope = resolveGradeTeacherScope({
+            roleCode: u.roleCode,
+            username: u.username,
+            position: u.position || st?.position || null,
+            assignedClassIds: u.assignedClassIds || st?.assignedClassIds || [],
+            teacherStaffCategory: st?.category || null,
+          });
+          return {
+            id: u.id,
+            full_name: u.fullName,
+            username: u.username,
+            role_label: mapScopeToRoleLabel(uScope, u.roleName),
+            scope: uScope,
+          };
+        });
+
+      res.json({
+        is_admin_collector: isCollector,
+        my_scope: scope,
+        my_role_label: mapScopeToRoleLabel(scope, actor.roleName),
+        categories: [...TEACHER_IMPORTANT_FILE_CATEGORIES],
+        users: userDirectory,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.get('/file-collections/requests', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const isCollector = isAdminCollectorActor(actor);
+      const scope = await resolveActorTeacherScope(actor);
+      const [reqRows, subRows] = await Promise.all([
+        db.select().from(fileCollectionRequests).orderBy(desc(fileCollectionRequests.id)),
+        db.select().from(fileCollectionSubmissions),
+      ]);
+
+      const filtered = reqRows.filter((r) => isCollector || requestMatchesTeacherScope(r, actor.id, scope));
+      const items = filtered.map((r) => ({
+        id: r.id,
+        created_by_user_id: r.createdByUserId,
+        created_by_name: r.createdByName,
+        title: r.title,
+        description: r.description,
+        category: r.category,
+        target_audience: r.targetAudience,
+        target_user_ids: r.targetUserIds || [],
+        due_date: r.dueDate,
+        status: r.status,
+        submission_count: subRows.filter((s) => s.requestId === r.id).length,
+        my_submission_count: subRows.filter((s) => s.requestId === r.id && s.senderUserId === actor.id).length,
+        created_at: r.createdAt,
+        updated_at: r.updatedAt,
+      }));
+      res.json({ items });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post('/file-collections/requests', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      if (!isAdminCollectorActor(actor)) {
+        res.status(403).json({ error: 'Hanya Admin / Administrator yang dapat membuat permintaan pengumpulan file.' });
+        return;
+      }
+      const b = req.body as Record<string, unknown>;
+      const title = String(b.title || '').trim();
+      if (!title) {
+        res.status(400).json({ error: 'Judul permintaan pengumpulan file wajib diisi.' });
+        return;
+      }
+      const targetAudience = ['all', 'guru_kelas', 'guru_mapel', 'staf', 'selected'].includes(String(b.target_audience || 'all'))
+        ? String(b.target_audience || 'all')
+        : 'all';
+      const targetUserIds = Array.isArray(b.target_user_ids) ? b.target_user_ids.map(Number).filter(Number.isFinite) : [];
+      const now = getJakartaNowISO();
+
+      const [ins] = await db
+        .insert(fileCollectionRequests)
+        .values({
+          createdByUserId: actor.id,
+          createdByName: actor.fullName,
+          title,
+          description: b.description ? String(b.description).trim() : null,
+          category: String(b.category || 'Administrasi Guru'),
+          targetAudience,
+          targetUserIds,
+          dueDate: b.due_date ? String(b.due_date).trim() : null,
+          status: 'open',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+
+      // Notify targeted active users
+      const [allUsers, allStaff] = await Promise.all([
+        db.select().from(users),
+        db.select().from(teachersStaff),
+      ]);
+
+      for (const u of allUsers) {
+        if (u.isActive === 0 || u.id === actor.id) continue;
+        const st =
+          (u.teacherStaffId ? allStaff.find((t) => t.id === u.teacherStaffId) : undefined) ||
+          allStaff.find((t) => t.userId === u.id);
+        const uScope = resolveGradeTeacherScope({
+          roleCode: u.roleCode,
+          username: u.username,
+          position: u.position || st?.position || null,
+          assignedClassIds: u.assignedClassIds || st?.assignedClassIds || [],
+          teacherStaffCategory: st?.category || null,
+        });
+        if (!requestMatchesTeacherScope(ins, u.id, uScope)) continue;
+        await db.insert(notifications).values({
+          recipientUserId: u.id,
+          senderUserId: actor.id,
+          senderName: actor.fullName,
+          type: 'file_collection_request',
+          title: 'Permintaan Pengumpulan File dari Admin',
+          message: `${actor.fullName} meminta pengumpulan file "${ins.title}"${ins.dueDate ? ` (batas waktu ${ins.dueDate})` : ''}.`,
+          linkModule: 'file-collections',
+          entityId: ins.id,
+          isRead: 0,
+          createdAt: now,
+        });
+      }
+
+      await appendActivityLog({
+        user: req.user,
+        module: 'Pengumpulan File',
+        action: `Membuat permintaan pengumpulan file "${ins.title}"`,
+      });
+
+      res.status(201).json({
+        ok: true,
+        item: {
+          id: ins.id,
+          created_by_user_id: ins.createdByUserId,
+          created_by_name: ins.createdByName,
+          title: ins.title,
+          description: ins.description,
+          category: ins.category,
+          target_audience: ins.targetAudience,
+          target_user_ids: ins.targetUserIds,
+          due_date: ins.dueDate,
+          status: ins.status,
+          submission_count: 0,
+          my_submission_count: 0,
+          created_at: ins.createdAt,
+          updated_at: ins.updatedAt,
+        },
+        message: 'Permintaan pengumpulan file dibuat dan notifikasi dikirim ke guru terkait.',
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.put('/file-collections/requests/:id', async (req: Request, res: Response) => {
+    try {
+      if (!isAdminCollectorActor(req.user!.dbUser)) {
+        res.status(403).json({ error: 'Akses ditolak.' });
+        return;
+      }
+      const id = Number(req.params.id);
+      const existing = (await db.select().from(fileCollectionRequests).where(eq(fileCollectionRequests.id, id)).limit(1))[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Permintaan pengumpulan tidak ditemukan.' });
+        return;
+      }
+      const b = req.body as Record<string, unknown>;
+      const now = getJakartaNowISO();
+      const [upd] = await db
+        .update(fileCollectionRequests)
+        .set({
+          title: b.title !== undefined ? String(b.title).trim() : existing.title,
+          description: b.description !== undefined ? (b.description ? String(b.description) : null) : existing.description,
+          category: b.category !== undefined ? String(b.category) : existing.category,
+          dueDate: b.due_date !== undefined ? (b.due_date ? String(b.due_date) : null) : existing.dueDate,
+          status: b.status === 'closed' || b.status === 'open' ? String(b.status) : existing.status,
+          updatedAt: now,
+        })
+        .where(eq(fileCollectionRequests.id, id))
+        .returning();
+      res.json({ ok: true, item: upd, message: 'Permintaan pengumpulan file diperbarui.' });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.delete('/file-collections/requests/:id', async (req: Request, res: Response) => {
+    try {
+      if (!isAdminCollectorActor(req.user!.dbUser)) {
+        res.status(403).json({ error: 'Akses ditolak.' });
+        return;
+      }
+      const id = Number(req.params.id);
+      await db.update(fileCollectionSubmissions).set({ requestId: null }).where(eq(fileCollectionSubmissions.requestId, id));
+      await db.delete(fileCollectionRequests).where(eq(fileCollectionRequests.id, id));
+      res.json({ ok: true, message: 'Permintaan pengumpulan dihapus.' });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.get('/file-collections/submissions', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const isCollector = isAdminCollectorActor(actor);
+      const [subRows, reqRows] = await Promise.all([
+        db.select().from(fileCollectionSubmissions).orderBy(desc(fileCollectionSubmissions.id)),
+        db.select().from(fileCollectionRequests),
+      ]);
+      const reqMap = new Map(reqRows.map((r) => [r.id, r.title]));
+
+      const requestIdFilter = req.query.request_id ? Number(req.query.request_id) : null;
+      const senderFilter = req.query.sender_user_id ? Number(req.query.sender_user_id) : null;
+      const statusFilter = String(req.query.review_status || '').trim();
+      const q = String(req.query.q || '').trim().toLowerCase();
+
+      const items = subRows
+        .filter((s) => {
+          if (!isCollector && s.senderUserId !== actor.id) return false;
+          if (requestIdFilter && s.requestId !== requestIdFilter) return false;
+          if (senderFilter && s.senderUserId !== senderFilter) return false;
+          if (statusFilter && s.reviewStatus !== statusFilter) return false;
+          if (q) {
+            const hay = [s.title, s.fileName, s.senderName, s.senderRoleLabel, s.category, s.notes || '']
+              .join(' ')
+              .toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .map((s) => ({
+          id: s.id,
+          request_id: s.requestId,
+          request_title: s.requestId ? reqMap.get(s.requestId) || null : null,
+          sender_user_id: s.senderUserId,
+          sender_name: s.senderName,
+          sender_role_label: s.senderRoleLabel,
+          source_private_file_id: s.sourcePrivateFileId,
+          title: s.title,
+          category: s.category,
+          file_name: s.fileName,
+          mime_type: s.mimeType,
+          file_size: s.fileSize,
+          notes: s.notes,
+          review_status: s.reviewStatus,
+          admin_note: s.adminNote,
+          archived_id: s.archivedId,
+          created_at: s.createdAt,
+          updated_at: s.updatedAt,
+        }));
+
+      res.json({ items });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post('/file-collections/submissions', upload.single('file'), async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      const scope = await resolveActorTeacherScope(actor);
+      const roleLabel = mapScopeToRoleLabel(scope, actor.roleName);
+      const b = (req.body || {}) as Record<string, unknown>;
+      const requestId = b.request_id ? Number(b.request_id) : null;
+      const sourcePrivateFileId = b.source_private_file_id ? Number(b.source_private_file_id) : null;
+
+      let fileName = '';
+      let mimeType: string | null = null;
+      let fileSize = 0;
+      let fileDataUrl: string | null = null;
+      let defaultTitle = '';
+      let defaultCategory = String(b.category || 'Administrasi Guru');
+
+      if (req.file) {
+        const validation = validateTeacherFileUpload(req.file);
+        if (!validation.ok) {
+          res.status(400).json({ error: validation.error });
+          return;
+        }
+        fileName = req.file.originalname;
+        mimeType = req.file.mimetype || null;
+        fileSize = req.file.size || 0;
+        fileDataUrl = toDataUrl(req.file);
+        defaultTitle = req.file.originalname;
+      } else if (sourcePrivateFileId) {
+        const privRow = (
+          await db.select().from(privateDraftFiles).where(eq(privateDraftFiles.id, sourcePrivateFileId)).limit(1)
+        )[0];
+        if (!privRow) {
+          res.status(404).json({ error: 'Berkas dari File Penting Guru tidak ditemukan.' });
+          return;
+        }
+        const pd = privRow.data as Record<string, unknown>;
+        const isOwner = privRow.ownerUid === req.user!.uid || Number(pd.owner_user_id || 0) === actor.id;
+        if (!isOwner) {
+          res.status(403).json({ error: 'Anda hanya dapat mengumpulkan berkas milik Anda sendiri.' });
+          return;
+        }
+        defaultTitle = String(pd.title || pd.file_name || 'Dokumen Guru');
+        defaultCategory = String(b.category || pd.category || 'Administrasi Guru');
+        if (pd.item_type === 'note') {
+          const text = String(pd.note_content || '');
+          const buf = Buffer.from(text, 'utf8');
+          fileName = `${defaultTitle.replace(/[^a-zA-Z0-9_-]+/g, '_')}.txt`;
+          mimeType = 'text/plain; charset=utf-8';
+          fileSize = buf.byteLength;
+          fileDataUrl = `data:text/plain;base64,${buf.toString('base64')}`;
+        } else {
+          fileName = String(pd.file_name || `${defaultTitle}.bin`);
+          mimeType = pd.mime_type ? String(pd.mime_type) : null;
+          fileSize = Number(pd.file_size || 0);
+          fileDataUrl = pd.file_data_url ? String(pd.file_data_url) : null;
+        }
+      } else {
+        res.status(400).json({ error: 'Unggah file atau pilih dokumen dari File Penting Guru terlebih dahulu.' });
+        return;
+      }
+
+      const now = getJakartaNowISO();
+      const finalTitle = String(b.title || defaultTitle || fileName).trim();
+      const [ins] = await db
+        .insert(fileCollectionSubmissions)
+        .values({
+          requestId,
+          senderUserId: actor.id,
+          senderName: actor.fullName,
+          senderRoleLabel: roleLabel,
+          sourcePrivateFileId,
+          title: finalTitle,
+          category: defaultCategory,
+          fileName,
+          mimeType,
+          fileSize,
+          fileDataUrl,
+          notes: b.notes ? String(b.notes).trim() : null,
+          reviewStatus: 'submitted',
+          adminNote: null,
+          archivedId: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+
+      // Notify active administrators
+      const allUsers = await db.select().from(users);
+      for (const u of allUsers) {
+        if (u.isActive === 0 || u.id === actor.id) continue;
+        if (isAdminCollectorActor(u)) {
+          await db.insert(notifications).values({
+            recipientUserId: u.id,
+            senderUserId: actor.id,
+            senderName: actor.fullName,
+            type: 'file_collection_submitted',
+            title: 'File Baru Dikumpulkan ke Admin',
+            message: `${actor.fullName} (${roleLabel}) mengumpulkan file "${finalTitle}".`,
+            linkModule: 'file-collections',
+            entityId: ins.id,
+            isRead: 0,
+            createdAt: now,
+          });
+        }
+      }
+
+      await appendActivityLog({
+        user: req.user,
+        module: 'Pengumpulan File',
+        action: `Mengumpulkan file "${finalTitle}" ke Admin`,
+      });
+
+      res.status(201).json({
+        ok: true,
+        item: {
+          id: ins.id,
+          request_id: ins.requestId,
+          sender_user_id: ins.senderUserId,
+          sender_name: ins.senderName,
+          sender_role_label: ins.senderRoleLabel,
+          title: ins.title,
+          category: ins.category,
+          file_name: ins.fileName,
+          file_size: ins.fileSize,
+          review_status: ins.reviewStatus,
+          created_at: ins.createdAt,
+        },
+        message: `File "${finalTitle}" berhasil dikumpulkan ke Administrator.`,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.get('/file-collections/submissions/:id/content', async (req: Request, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      const sub = (await db.select().from(fileCollectionSubmissions).where(eq(fileCollectionSubmissions.id, id)).limit(1))[0];
+      if (!sub) {
+        res.status(404).json({ error: 'Berkas pengumpulan tidak ditemukan.' });
+        return;
+      }
+      const isCollector = isAdminCollectorActor(req.user!.dbUser);
+      if (!isCollector && sub.senderUserId !== req.user!.dbUser.id) {
+        res.status(403).json({ error: 'Anda tidak memiliki izin membuka berkas ini.' });
+        return;
+      }
+      const inline = req.query.download !== '1';
+      sendDataUrlOrBuffer(res, sub.fileDataUrl, sub.fileName, sub.mimeType, inline);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.put('/file-collections/submissions/:id/review', async (req: Request, res: Response) => {
+    try {
+      const actor = req.user!.dbUser;
+      if (!isAdminCollectorActor(actor)) {
+        res.status(403).json({ error: 'Hanya Admin / Administrator yang dapat memeriksa atau mengarsipkan pengumpulan file.' });
+        return;
+      }
+      const id = Number(req.params.id);
+      const existing = (await db.select().from(fileCollectionSubmissions).where(eq(fileCollectionSubmissions.id, id)).limit(1))[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Berkas pengumpulan tidak ditemukan.' });
+        return;
+      }
+      const b = (req.body || {}) as Record<string, unknown>;
+      const now = getJakartaNowISO();
+      let archivedId = existing.archivedId;
+      let nextStatus = b.review_status ? String(b.review_status) : existing.reviewStatus;
+
+      if (b.archive_to_school && !archivedId) {
+        const archiveData = {
+          title: existing.title,
+          document_number: null,
+          category_id: 7,
+          category_name: existing.category || 'Lainnya',
+          subcategory: `Pengumpulan: ${existing.senderRoleLabel}`,
+          document_date: existing.createdAt.slice(0, 10) || getJakartaDateISO(),
+          tags: ['pengumpulan-guru', existing.senderName],
+          description: existing.notes || `Dikumpulkan oleh ${existing.senderName} (${existing.senderRoleLabel})`,
+          file_name: existing.fileName,
+          mime_type: existing.mimeType,
+          file_size: existing.fileSize,
+          file_data_url: existing.fileDataUrl,
+          uploaded_by_name: `${existing.senderName} (diarsipkan oleh ${actor.fullName})`,
+          created_at: now,
+        };
+        const [archIns] = await db.insert(archives).values({ data: archiveData, updatedAt: now }).returning();
+        archivedId = archIns.id;
+        nextStatus = 'archived';
+      } else if (!['submitted', 'reviewed', 'archived'].includes(nextStatus)) {
+        nextStatus = 'reviewed';
+      }
+
+      const adminNote = b.admin_note !== undefined ? (b.admin_note ? String(b.admin_note).trim() : null) : existing.adminNote;
+      const [upd] = await db
+        .update(fileCollectionSubmissions)
+        .set({
+          reviewStatus: nextStatus,
+          adminNote,
+          archivedId,
+          updatedAt: now,
+        })
+        .where(eq(fileCollectionSubmissions.id, id))
+        .returning();
+
+      if (existing.senderUserId !== actor.id) {
+        await db.insert(notifications).values({
+          recipientUserId: existing.senderUserId,
+          senderUserId: actor.id,
+          senderName: actor.fullName,
+          type: 'file_collection_reviewed',
+          title: nextStatus === 'archived' ? 'File Diarsipkan oleh Admin' : 'File Ditinjau oleh Admin',
+          message: `File "${existing.title}" yang Anda kumpulkan berstatus ${nextStatus === 'archived' ? 'Diarsipkan di Arsip Sekolah' : 'Sudah Ditinjau'}.${adminNote ? ` Catatan: ${adminNote}` : ''}`,
+          linkModule: 'file-collections',
+          entityId: existing.id,
+          isRead: 0,
+          createdAt: now,
+        });
+      }
+
+      res.json({
+        ok: true,
+        item: {
+          id: upd.id,
+          review_status: upd.reviewStatus,
+          admin_note: upd.adminNote,
+          archived_id: upd.archivedId,
+        },
+        message:
+          nextStatus === 'archived'
+            ? 'File berhasil disimpan ke Manajemen Arsip Sekolah.'
+            : 'Status pengumpulan file berhasil diperbarui.',
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.delete('/file-collections/submissions/:id', async (req: Request, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      const existing = (await db.select().from(fileCollectionSubmissions).where(eq(fileCollectionSubmissions.id, id)).limit(1))[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Berkas pengumpulan tidak ditemukan.' });
+        return;
+      }
+      const isCollector = isAdminCollectorActor(req.user!.dbUser);
+      if (!isCollector && existing.senderUserId !== req.user!.dbUser.id) {
+        res.status(403).json({ error: 'Anda tidak berhak menghapus berkas pengumpulan ini.' });
+        return;
+      }
+      await db.delete(fileCollectionSubmissions).where(eq(fileCollectionSubmissions.id, id));
+      res.json({ ok: true, message: 'Berkas pengumpulan dihapus.' });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 

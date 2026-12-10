@@ -22,6 +22,13 @@ import {
   resolveSafeStoragePath,
 } from '../utils/domain.ts';
 import { formatIndonesianDecimal, formatLegerScoreCell, type LegerSubjectConfig } from '../utils/legerCalculations.ts';
+import {
+  computeKumerPortraitLayout,
+  formatKumerRomanClassName,
+  formatKumerSemesterRoman,
+  KUMER_SCORE_COLUMNS,
+  type KumerScoreMap,
+} from '../utils/kumerGradeLogic.ts';
 import { APP_ROOT, getStoredFileBuffer, UPLOADS_DIR } from '../utils/upload.ts';
 
 export const PAPER_DIMENSIONS: Record<'A4' | 'F4' | 'Legal', [number, number]> = {
@@ -2046,3 +2053,270 @@ export async function generateLegerPdf(
     doc.end();
   });
 }
+
+export async function generateKumerGradePdf(
+  params: {
+    academicYearName: string;
+    semester: 'Ganjil' | 'Genap';
+    className: string;
+    subjectName: string;
+    teacherName: string;
+    teacherNip?: string | null;
+    teacherRoleLabel?: string;
+    documentDate?: string;
+    paperSize?: 'A4' | 'F4' | string;
+    rows: Array<{
+      nis: string;
+      full_name: string;
+      scores: KumerScoreMap;
+    }>;
+  },
+  settings: Record<string, string>,
+): Promise<Buffer> {
+  const layout = computeKumerPortraitLayout({
+    paperSize: params.paperSize,
+    rowCount: Math.max(1, params.rows.length),
+  });
+  const pageWidth = layout.pageWidthPt;
+  const pageHeight = layout.pageHeightPt;
+  const marginL = layout.marginLR;
+  const marginR = layout.marginLR;
+  const marginT = layout.marginTB;
+  const marginB = layout.marginTB + 6;
+  const tableW = layout.tableWidthPt;
+
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({
+      size: [pageWidth, pageHeight],
+      margins: { top: marginT, bottom: marginB, left: marginL, right: marginR },
+      bufferPages: true,
+      info: {
+        Title: `Daftar Nilai Kumer (${layout.paperSize} Portrait) - ${params.subjectName} Kelas ${params.className}`,
+        Author: settings.school_name || 'SD NEGERI DURI KOSAMBI 04 PAGI',
+        Subject: `Semester ${params.semester} ${params.academicYearName}`,
+      },
+    });
+    const chunks: Buffer[] = [];
+    doc.on('data', (c: Buffer) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    // 29 columns: NO. URUT (1), NO. INDUK (1), NAMA (1), FORMATIF (20), SUMATIF LM (5), SAS (1)
+    const { colNoW, colNisW, colNameW, colSasW, scoreColW } = layout;
+
+    const xNo = marginL;
+    const xNis = xNo + colNoW;
+    const xName = xNis + colNisW;
+    const xFormatifStart = xName + colNameW;
+    const xSumLmStart = xFormatifStart + 20 * scoreColW;
+    const xSas = xSumLmStart + 5 * scoreColW;
+
+    const h1 = 15;
+    const h2 = 15;
+    const h3 = 14;
+    const headerH = h1 + h2 + h3;
+
+    const romanClass = formatKumerRomanClassName(params.className);
+    const romanSem = formatKumerSemesterRoman(params.semester);
+
+    const drawTitle = (): number => {
+      doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#000000').text('DAFTAR NILAI', marginL, marginT, {
+        width: tableW,
+        align: 'center',
+      });
+      doc.font('Helvetica-Bold').fontSize(9.5).text(
+        `SEMESTER ${romanSem} TAHUN PELAJARAN ${params.academicYearName}`,
+        marginL,
+        marginT + 13,
+        { width: tableW, align: 'center' },
+      );
+
+      const metaY = marginT + 31;
+      doc.font('Helvetica-Bold').fontSize(8.2);
+      doc.text('KELAS', marginL, metaY, { lineBreak: false });
+      doc.text(`: ${romanClass}`, marginL + 86, metaY, { lineBreak: false });
+      doc.text('MATA PELAJARAN', marginL, metaY + 12, { lineBreak: false });
+      doc.text(`: ${params.subjectName.toUpperCase()}`, marginL + 86, metaY + 12, { lineBreak: false });
+      return metaY + 27;
+    };
+
+    const drawHeader = (y: number): number => {
+      doc.save();
+      doc.lineWidth(0.65).strokeColor('#000000');
+      doc.rect(marginL, y, tableW, headerH).fillAndStroke('#F8FAFC', '#000000');
+
+      // Rowspan=3 vertical dividers
+      [xNis, xName, xFormatifStart, xSumLmStart, xSas].forEach((x) => {
+        doc.moveTo(x, y).lineTo(x, y + headerH).stroke();
+      });
+
+      // FORMATIF horizontal dividers (row 1->2, row 2->3)
+      doc.moveTo(xFormatifStart, y + h1).lineTo(xSumLmStart, y + h1).stroke();
+      doc.moveTo(xFormatifStart, y + h1 + h2).lineTo(xSas, y + h1 + h2).stroke();
+
+      // 5 LM group dividers (row 2->3) and 20 TP dividers (row 3)
+      for (let lm = 0; lm < 5; lm++) {
+        const lmX = xFormatifStart + lm * 4 * scoreColW;
+        if (lm > 0) {
+          doc.moveTo(lmX, y + h1).lineTo(lmX, y + headerH).stroke();
+        }
+        for (let tp = 1; tp < 4; tp++) {
+          const tpX = lmX + tp * scoreColW;
+          doc.moveTo(tpX, y + h1 + h2).lineTo(tpX, y + headerH).stroke();
+        }
+      }
+
+      // Sumatif LM dividers (row 3)
+      for (let i = 1; i < 5; i++) {
+        const sx = xSumLmStart + i * scoreColW;
+        doc.moveTo(sx, y + h1 + h2).lineTo(sx, y + headerH).stroke();
+      }
+
+      doc.fillColor('#000000').font('Helvetica-Bold').fontSize(5.4);
+      doc.text('NO.', xNo, y + 13, { width: colNoW, align: 'center', lineBreak: false });
+      doc.text('URUT', xNo, y + 21, { width: colNoW, align: 'center', lineBreak: false });
+
+      doc.text('NO.', xNis, y + 13, { width: colNisW, align: 'center', lineBreak: false });
+      doc.text('INDUK', xNis, y + 21, { width: colNisW, align: 'center', lineBreak: false });
+
+      doc.fontSize(6.8).text('NAMA', xName, y + 18, { width: colNameW, align: 'center', lineBreak: false });
+
+      doc.fontSize(6.6).text('FORMATIF', xFormatifStart, y + 4.5, {
+        width: 20 * scoreColW,
+        align: 'center',
+        lineBreak: false,
+      });
+
+      doc.fontSize(5.4);
+      doc.text('SUMATIF LINGKUP', xSumLmStart, y + 7, { width: 5 * scoreColW, align: 'center', lineBreak: false });
+      doc.text('MATERI', xSumLmStart, y + 16, { width: 5 * scoreColW, align: 'center', lineBreak: false });
+
+      doc.fontSize(4.7);
+      doc.text('SUMATIF', xSas, y + 10, { width: colSasW, align: 'center', lineBreak: false });
+      doc.text('AKHIR', xSas, y + 19, { width: colSasW, align: 'center', lineBreak: false });
+      doc.text('SEM.', xSas, y + 28, { width: colSasW, align: 'center', lineBreak: false });
+
+      doc.fontSize(5.2);
+      for (let lm = 1; lm <= 5; lm++) {
+        const lmX = xFormatifStart + (lm - 1) * 4 * scoreColW;
+        doc.text(`Lingkup Materi ${lm}`, lmX + 0.5, y + h1 + 4.5, {
+          width: 4 * scoreColW - 1,
+          align: 'center',
+          ellipsis: true,
+          lineBreak: false,
+        });
+        for (let tp = 1; tp <= 4; tp++) {
+          const tpX = lmX + (tp - 1) * scoreColW;
+          doc.text(`TP${tp}`, tpX, y + h1 + h2 + 4, { width: scoreColW, align: 'center', lineBreak: false });
+        }
+        const sumX = xSumLmStart + (lm - 1) * scoreColW;
+        doc.text(`LM${lm}`, sumX, y + h1 + h2 + 4, { width: scoreColW, align: 'center', lineBreak: false });
+      }
+
+      doc.restore();
+      return y + headerH;
+    };
+
+    const sigReserve = layout.signatureReservePt;
+    const rowH = layout.rowHeightPt;
+    const fSize = layout.fontSizePt;
+
+    let curY = drawHeader(drawTitle());
+
+    params.rows.forEach((row, idx) => {
+      if (curY + rowH > pageHeight - marginB - sigReserve) {
+        doc.addPage({ size: [pageWidth, pageHeight], margins: { top: marginT, bottom: marginB, left: marginL, right: marginR } });
+        curY = drawHeader(marginT + 4);
+      }
+
+      doc.save();
+      doc.lineWidth(0.45).strokeColor('#000000');
+      doc.rect(marginL, curY, tableW, rowH).stroke();
+
+      [xNis, xName, xFormatifStart, xSumLmStart, xSas].forEach((x) => {
+        doc.moveTo(x, curY).lineTo(x, curY + rowH).stroke();
+      });
+      for (let i = 1; i < 25; i++) {
+        const sx = xFormatifStart + i * scoreColW;
+        doc.moveTo(sx, curY).lineTo(sx, curY + rowH).stroke();
+      }
+
+      const textY = curY + Math.max(1.8, (rowH - fSize) / 2 - 0.5);
+      doc.fillColor('#000000').font('Helvetica').fontSize(fSize);
+      doc.text(String(idx + 1), xNo, textY, { width: colNoW, align: 'center', lineBreak: false });
+      doc.text(row.nis || '', xNis + 0.5, textY, { width: colNisW - 1, align: 'center', lineBreak: false });
+      doc.text(row.full_name, xName + 2.5, textY, { width: colNameW - 5, align: 'left', ellipsis: true, lineBreak: false });
+
+      doc.fontSize(Math.min(fSize, 6.2));
+      KUMER_SCORE_COLUMNS.forEach((col, colIdx) => {
+        const val = row.scores?.[col.key];
+        const formatted = formatLegerScoreCell(val);
+        if (!formatted) return;
+        if (colIdx < 25) {
+          const cx = xFormatifStart + colIdx * scoreColW;
+          doc.text(formatted, cx, textY, { width: scoreColW, align: 'center', lineBreak: false });
+        } else {
+          doc.text(formatted, xSas, textY, { width: colSasW, align: 'center', lineBreak: false });
+        }
+      });
+
+      doc.restore();
+      curY += rowH;
+    });
+
+    if (curY + sigReserve > pageHeight - marginB) {
+      doc.addPage({ size: [pageWidth, pageHeight], margins: { top: marginT, bottom: marginB, left: marginL, right: marginR } });
+      curY = marginT + 8;
+    }
+
+    const ketY = curY + 8;
+    doc.font('Helvetica').fontSize(7.2).fillColor('#000000');
+    doc.text('Keterangan:', marginL, ketY, { lineBreak: false });
+    doc.text('TP = Tujuan Pembelajaran', marginL, ketY + 9, { lineBreak: false });
+    doc.text('LM = Lingkup Materi', marginL, ketY + 18, { lineBreak: false });
+
+    const sigY = ketY + 10;
+    const leftSigX = marginL + 112;
+    const rightSigX = pageWidth - marginR - 175;
+    const cityName = settings.city_name || 'Jakarta';
+    const docDateText = params.documentDate
+      ? formatTanggalIndonesia(params.documentDate)
+      : '................................';
+
+    doc.font('Helvetica').fontSize(7.8);
+    doc.text('Mengetahui,', leftSigX, sigY, { lineBreak: false });
+    doc.text('Kepala sekolah', leftSigX, sigY + 10, { lineBreak: false });
+    doc.font('Helvetica-Bold').text(settings.signer_name || 'Sukaesih, S.Pd.', leftSigX, sigY + 38, {
+      underline: true,
+      lineBreak: false,
+    });
+    doc.font('Helvetica').text(`NIP. ${settings.signer_nip || '197504081998032003'}`, leftSigX, sigY + 48, {
+      lineBreak: false,
+    });
+
+    const roleLabel = params.teacherRoleLabel || 'Wali Kelas';
+    doc.text(`${cityName}, ${docDateText}`, rightSigX, sigY, { lineBreak: false });
+    doc.text(`${roleLabel},`, rightSigX, sigY + 10, { lineBreak: false });
+    doc.font('Helvetica-Bold').text(params.teacherName || '........................................', rightSigX, sigY + 38, {
+      underline: Boolean(params.teacherName),
+      lineBreak: false,
+    });
+    doc.font('Helvetica').text(params.teacherNip ? `NIP. ${params.teacherNip}` : 'NIP.', rightSigX, sigY + 48, {
+      lineBreak: false,
+    });
+
+    const range = doc.bufferedPageRange();
+    for (let i = 0; i < range.count; i++) {
+      doc.switchToPage(i);
+      doc.font('Helvetica').fontSize(6.8).fillColor('#64748B').text(
+        `${layout.paperLabel} · Halaman ${i + 1} dari ${range.count}`,
+        marginL,
+        pageHeight - 13,
+        { width: tableW, align: 'right', lineBreak: false },
+      );
+    }
+
+    doc.end();
+  });
+}
+
